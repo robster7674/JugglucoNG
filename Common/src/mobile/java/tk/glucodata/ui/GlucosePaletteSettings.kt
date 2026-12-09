@@ -1,12 +1,12 @@
 package tk.glucodata.ui
 
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.ButtonDefaults
 import android.graphics.Color as AndroidColor
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -39,7 +39,10 @@ import tk.glucodata.GlucoseRangeColors
 import tk.glucodata.GlucoseRangeColors.Band
 import tk.glucodata.GlucoseRangeColors.Palette
 import tk.glucodata.R
+import tk.glucodata.ui.components.SliderHeader
+import tk.glucodata.ui.components.SliderHeaderGap
 import tk.glucodata.ui.components.ColorSwatchButton
+import tk.glucodata.ui.symbols.Symbols
 
 private val BASE_PRESETS =
     listOf(Palette.MUTED, Palette.VIBRANT, Palette.AURORA, Palette.GDH_LIKE)
@@ -87,7 +90,9 @@ fun GlucosePalettePresetSelector(modifier: Modifier = Modifier) {
                     GlucosePaletteState.clearOverrides(context)
                 },
                 label = { Text(stringResource(presetLabelRes(preset))) },
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f),
+                shapes = FilterChipDefaults.shapes(),
+                colors = FilterChipDefaults.filterChipColors()
             )
         }
     }
@@ -106,7 +111,9 @@ fun GlucosePaletteResetAllButton(modifier: Modifier = Modifier) {
             )
             TextButton(
                 onClick = { GlucosePaletteState.clearOverrides(context) },
-                modifier = Modifier.align(Alignment.End)
+                modifier = Modifier.align(Alignment.End),
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.TextButtonContentPadding
             ) {
                 Text(stringResource(R.string.glucose_palette_reset_all))
             }
@@ -122,7 +129,7 @@ fun GlucoseBandColorButton(
 ) {
     val context = LocalContext.current
     val revision = GlucosePaletteState.revision
-    val isDark = androidx.compose.foundation.isSystemInDarkTheme()
+    val isDark = tk.glucodata.ui.isAppInDarkTheme()
     var showDialog by remember { mutableStateOf(false) }
     val color = remember(revision, isDark, band) { effectiveBandColor(band, isDark) }
 
@@ -161,7 +168,7 @@ fun GlucoseTargetBackgroundColorButton(
 ) {
     val context = LocalContext.current
     val revision = GlucosePaletteState.revision
-    val isDark = androidx.compose.foundation.isSystemInDarkTheme()
+    val isDark = tk.glucodata.ui.isAppInDarkTheme()
     var showDialog by remember { mutableStateOf(false) }
     val color = remember(revision, isDark) {
         GlucoseRangeColors.targetBackground(isDark)
@@ -224,7 +231,7 @@ fun ExpressiveColorPickerDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 tk.glucodata.ui.components.ExpressiveHueWheelPicker(
                     hue = colorState.hue,
                     onHueChange = { hue ->
@@ -250,12 +257,8 @@ fun ExpressiveColorPickerDialog(
                 )
                 if (showOpacity) {
                     LabeledColorSlider(
-                        label = stringResource(
-                            R.string.opacity_percent,
-                            (colorState.alpha * 100f).roundToInt()
-                        ),
+                        label = stringResource(R.string.opacity_label),
                         value = colorState.alpha,
-                        showTrailingValue = false,
                         onValueChange = { alpha ->
                             updateColorState(colorState.copy(alpha = alpha.coerceIn(0f, 1f)))
                         }
@@ -275,7 +278,7 @@ fun ExpressiveColorPickerDialog(
                     isError = parsedColor == null,
                     leadingIcon = {
                         Icon(
-                            imageVector = Icons.Default.Palette,
+                            imageVector = Symbols.PaletteFilled,
                             contentDescription = null
                         )
                     },
@@ -296,7 +299,9 @@ fun ExpressiveColorPickerDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { onConfirm(composedColor) }
+                onClick = { onConfirm(composedColor) },
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.TextButtonContentPadding
             ) {
                 Text(stringResource(R.string.save))
             }
@@ -304,11 +309,11 @@ fun ExpressiveColorPickerDialog(
         dismissButton = {
             Row {
                 if (onReset != null) {
-                    TextButton(onClick = onReset) {
+                    TextButton(onClick = onReset, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
                         Text(stringResource(R.string.glucose_palette_reset))
                     }
                 }
-                TextButton(onClick = onDismiss) {
+                TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
                     Text(stringResource(R.string.cancel))
                 }
             }
@@ -320,24 +325,13 @@ fun ExpressiveColorPickerDialog(
 private fun LabeledColorSlider(
     label: String,
     value: Float,
-    showTrailingValue: Boolean = true,
     onValueChange: (Float) -> Unit
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier.weight(1f)
-            )
-            if (showTrailingValue) {
-                Text(
-                    text = "${(value * 100f).roundToInt()}%",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
+    Column(verticalArrangement = Arrangement.spacedBy(SliderHeaderGap)) {
+        SliderHeader(
+            label = label,
+            value = stringResource(R.string.percentage_format, (value * 100f).roundToInt())
+        )
         Slider(
             value = value,
             onValueChange = onValueChange,

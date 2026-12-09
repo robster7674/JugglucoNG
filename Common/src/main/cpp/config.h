@@ -22,7 +22,7 @@
 
 //#define USE_HEBREW 1
 //#define USE_RUSSIAN 1
-//#define SPANISH 1
+#define SPANISH 1
 #define quotes(x) #x
 #undef NDEBUG
 #ifndef NDK_DEBUG
@@ -73,9 +73,7 @@
 //#ifndef NOLOG
 //#define SIHISTORY 1
 //#endif
-#ifndef WEAROS
-#define OLDEVERSENSE 1
-#else
+#ifdef WEAROS
 //#define DONTTALK 1
 #endif
 

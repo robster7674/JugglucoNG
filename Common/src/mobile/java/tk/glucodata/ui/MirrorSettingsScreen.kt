@@ -2,12 +2,13 @@
 
 package tk.glucodata.ui
 
+import tk.glucodata.ui.components.IconButtonTooltip
 import android.app.Activity
 import android.content.Context
-import android.os.Build
-import android.text.Html
-import android.widget.TextView
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
+import android.text.format.DateUtils
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -16,53 +17,126 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material.icons.outlined.QrCode
-import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.fromHtml
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.navigation.NavController
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
-import org.json.JSONObject
 import tk.glucodata.MainActivity
 import tk.glucodata.Natives
 import tk.glucodata.R
+import tk.glucodata.CloneIceNetworkConfig
+import tk.glucodata.CloneIceNetworkConfigStore
+import tk.glucodata.CloneTransport
+import tk.glucodata.CloneTransportPresentation
 import tk.glucodata.ui.components.*
+import tk.glucodata.ui.components.DeviceAction
+import tk.glucodata.ui.components.DeviceActionTone
+import tk.glucodata.ui.components.DeviceCard
+import tk.glucodata.ui.components.DeviceDetail
+import tk.glucodata.ui.components.DevicePauseButton
 import tk.glucodata.ui.util.ConnectedButtonGroup
 import tk.glucodata.util.DiscoveredMirror
 import tk.glucodata.util.MDnsManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import tk.glucodata.ui.symbols.Symbols
 
 private const val UNIFIED_EXTRA_SCAN_TEXT = "tk.glucodata.extra.scan_text"
 private const val UNIFIED_EXTRA_SCAN_CONTEXT = "tk.glucodata.extra.scan_context"
 private const val UNIFIED_SCAN_CONTEXT_MIRROR = 1
+
+private object CloneHostTransitionRunner {
+    private val running = AtomicBoolean(false)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val executor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "Clone host transition").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var desiredCloneEnabled: Boolean? = null
+
+    fun isRunning(): Boolean = running.get()
+
+    fun desiredEnabled(): Boolean? = desiredCloneEnabled
+
+    fun start(
+        connectionIndices: () -> List<Int>,
+        deactivated: Boolean,
+        cloneEnabledAfterTransition: Boolean,
+        beforeNative: () -> Unit,
+        afterNative: () -> Unit,
+        onFinished: () -> Unit,
+    ): Boolean {
+        if (!running.compareAndSet(false, true)) return false
+        desiredCloneEnabled = cloneEnabledAfterTransition
+
+        val indices = try {
+            beforeNative()
+            connectionIndices().also { resolved ->
+                if (deactivated) resolved.forEach(Natives::prepareHostDeactivation)
+            }
+        } catch (error: Throwable) {
+            tk.glucodata.Log.stack("MirrorSettings", "prepare Clone host transition", error)
+            desiredCloneEnabled = null
+            running.set(false)
+            onFinished()
+            return false
+        }
+
+        executor.execute {
+            try {
+                indices.forEach { index -> Natives.setHostDeactivated(index, deactivated) }
+                afterNative()
+            } catch (error: Throwable) {
+                tk.glucodata.Log.stack("MirrorSettings", "run Clone host transition", error)
+            } finally {
+                desiredCloneEnabled = null
+                running.set(false)
+                mainHandler.post(onFinished)
+            }
+        }
+        return true
+    }
+}
 
 private enum class ConnTestState { IDLE, TESTING, SUCCESS, FAILURE }
 
@@ -96,21 +170,106 @@ private suspend fun testJugglucoConnection(host: String, port: Int): Boolean =
 // ── QR Code ──────────────────────────────────────────────────────────────────
 
 @Composable
-fun QRCodeImage(content: String, size: Int = 500) {
+fun QRCodeImage(content: String, size: Int, modifier: Modifier = Modifier) {
     if (content.isEmpty()) return
-    val bitmap = remember(content) {
-        try { com.journeyapps.barcodescanner.BarcodeEncoder().encodeBitmap(content, com.google.zxing.BarcodeFormat.QR_CODE, size, size) }
+    val bitmap = remember(content, size) {
+        try {
+            com.journeyapps.barcodescanner.BarcodeEncoder().encodeBitmap(
+                content,
+                com.google.zxing.BarcodeFormat.QR_CODE,
+                size,
+                size,
+                MIRROR_QR_ENCODE_HINTS
+            )
+        }
         catch (_: Exception) { null }
     }
     bitmap?.let {
-        androidx.compose.foundation.Image(bitmap = it.asImageBitmap(), contentDescription = "QR Code", modifier = Modifier.size(240.dp))
+        androidx.compose.foundation.Image(
+            bitmap = it.asImageBitmap(),
+            contentDescription = stringResource(R.string.qr_code),
+            modifier = modifier,
+            filterQuality = FilterQuality.None
+        )
     }
 }
 
 fun injectMirrorJson(jsonstr: String, context: Context): Boolean {
+    val receptionWasEnabled = tk.glucodata.CloneSensorRegistry.isReceptionEnabled()
+    var previousTurnConfig: HybridQrTurnConfig? = null
+    var previousTurnWasPresent = false
+    var previousIceConfig: CloneIceNetworkConfig? = null
+    var turnChanged = false
+    var iceConfigChanged = false
+    var hostCommitted = false
+
+    fun rollbackNetworkConfiguration() {
+        if (turnChanged) {
+            if (previousTurnWasPresent && previousTurnConfig != null) {
+                Natives.setTurnServer(
+                    0,
+                    previousTurnConfig!!.host,
+                    previousTurnConfig!!.port,
+                    previousTurnConfig!!.username,
+                    previousTurnConfig!!.password,
+                )
+            } else {
+                Natives.deleteTurnServer(0)
+            }
+        }
+        if (iceConfigChanged && previousIceConfig != null &&
+            !CloneIceNetworkConfigStore.save(context, previousIceConfig!!)
+        ) {
+            tk.glucodata.Log.e("MirrorSettings", "Could not restore Clone ICE settings")
+        }
+    }
+
     try {
-        val jsonClean = if (jsonstr.endsWith(" MirrorJuggluco")) jsonstr.dropLast(15) else jsonstr
-        val json = JSONObject(jsonClean)
+        val json = parseMirrorQrJson(jsonstr)
+        val turnConfig = parseHybridQrTurnConfig(json)
+        val iceConfig = parseHybridQrIceConfig(json, turnConfig)
+        if (turnConfig != null) {
+            previousTurnWasPresent = Natives.TurnServerNR() > 0
+            if (previousTurnWasPresent) {
+                previousTurnConfig = HybridQrTurnConfig(
+                    host = Natives.getTurnHost(0).orEmpty(),
+                    port = Natives.getTurnPort(0),
+                    username = Natives.getTurnUser(0).orEmpty(),
+                    password = Natives.getTurnPassword(0).orEmpty(),
+                )
+            }
+        }
+        if (iceConfig != null) {
+            previousIceConfig = CloneIceNetworkConfigStore.load(context)
+        }
+        // A newly scanned connection is active immediately. Open the local
+        // receiver gate before native startup so its first authenticated packet
+        // cannot race a previously stored global-off state.
+        tk.glucodata.CloneSensorRegistry.setReceptionEnabled(true)
+        if (turnConfig != null) {
+            Natives.setTurnServer(
+                0, turnConfig.host, turnConfig.port,
+                turnConfig.username, turnConfig.password
+            )
+            turnChanged = true
+        }
+        if (iceConfig != null) {
+            val saved = CloneIceNetworkConfigStore.save(
+                context,
+                CloneIceNetworkConfig(
+                    rendezvousHost = iceConfig.rendezvousHost,
+                    rendezvousPort = iceConfig.rendezvousPort,
+                    useTurnForStun = iceConfig.useTurnForStun,
+                    verifyRendezvousCertificate = iceConfig.verifyRendezvousCertificate,
+                    useLocalDiscovery = iceConfig.useLocalDiscovery,
+                    // Address-family preference belongs to this phone, not the QR sender.
+                    preferIPv4 = previousIceConfig?.preferIPv4 ?: false,
+                    allowFallbackServers = previousIceConfig?.allowFallbackServers ?: false,
+                ),
+            )
+            if (!saved) throw IllegalStateException("Could not save Clone ICE settings")
+            iceConfigChanged = true
+        }
         val iceLabel = json.optString("ICElabel").takeIf { it.isNotEmpty() }
         val namesArray = json.optJSONArray("names")
         val names = if (namesArray != null) {
@@ -130,13 +289,19 @@ fun injectMirrorJson(jsonstr: String, context: Context): Boolean {
             iceLabel, json.optBoolean("side", false)
         )
         if (pos < 0) {
+            tk.glucodata.CloneSensorRegistry.setReceptionEnabled(receptionWasEnabled)
+            rollbackNetworkConfiguration()
             Toast.makeText(context, changeHostErrorMessage(context, pos), Toast.LENGTH_SHORT).show()
             return false
         }
+        hostCommitted = true
+        refreshMirrorNetworking(context, reset = turnConfig != null || iceConfig != null)
         Toast.makeText(context, context.getString(R.string.mirrorscansucces), Toast.LENGTH_SHORT).show()
-        tk.glucodata.Applic.wakemirrors()
         return true
-    } catch (_: Exception) {
+    } catch (error: Exception) {
+        tk.glucodata.CloneSensorRegistry.setReceptionEnabled(receptionWasEnabled)
+        if (!hostCommitted) rollbackNetworkConfiguration()
+        tk.glucodata.Log.stack("MirrorSettings", "Import Clone QR", error)
         Toast.makeText(context, context.getString(R.string.mirror_invalid_qr_data), Toast.LENGTH_SHORT).show()
         return false
     }
@@ -153,6 +318,130 @@ private fun changeHostErrorMessage(context: Context, code: Int): String = when (
     else -> context.getString(R.string.mirror_error_with_code, code)
 }
 
+private data class QuickPairSender(val index: Int, val created: Boolean)
+
+private fun readMirrorConnectionSnapshots(): List<MirrorConnectionSnapshot> =
+    (0 until Natives.backuphostNr()).map { index ->
+        val iceLabel = Natives.getICElabel(index)
+        MirrorConnectionSnapshot(
+            index = index,
+            label = Natives.getbackuplabel(index),
+            isIce = !iceLabel.isNullOrBlank(),
+            iceSide = !iceLabel.isNullOrBlank() && Natives.getICEside(index),
+            isWearOs = Natives.isWearOS(index),
+            sendsData = Natives.getbackuphostnums(index) ||
+                Natives.getbackuphoststream(index) ||
+                Natives.getbackuphostscans(index),
+            receivesData = (Natives.getbackuphostreceive(index) and 2) != 0,
+            isDeactivated = Natives.getHostDeactivated(index),
+            isPending = Natives.isBackupHostPending(index)
+        )
+    }
+
+private fun refreshMirrorNetworking(context: Context, reset: Boolean = true) {
+    if (reset) Natives.resetnetwork()
+    tk.glucodata.CloneBackgroundLiveness.sync()
+    tk.glucodata.Applic.updateservice(context, Natives.getusebluetooth())
+    tk.glucodata.Applic.wakemirrors()
+}
+
+private fun finishCloneReceptionDisable() {
+    tk.glucodata.CloneSensorRegistry.deactivateAllCloneSensors()
+    // Drop the mobile snapshot cache too, then immediately resolve Nightscout
+    // or local Journal state for every IOB consumer.
+    tk.glucodata.OutboundApiJournalSnapshot.journalChanged()
+}
+
+private fun deleteAnnouncementSender(
+    session: ClonePairingSession,
+    ownedByAnnouncement: Boolean,
+    kind: QuickPairKind,
+): Boolean {
+    val connection = findPairingConnection(session)
+    if (!shouldDeleteAnnouncementSender(connection, ownedByAnnouncement, kind)) return false
+    Natives.deletebackuphost(connection!!.index)
+    return true
+}
+
+private fun ensureQuickPairSender(context: Context, kind: QuickPairKind): QuickPairSender {
+    val connections = readMirrorConnectionSnapshots()
+    reusableQuickPairIndex(connections, kind)?.let { index ->
+        if (connections.first { it.index == index }.isDeactivated) {
+            tk.glucodata.CloneSensorRegistry.setReceptionEnabled(true)
+            Natives.setHostDeactivated(index, false)
+            refreshMirrorNetworking(context)
+        }
+        return QuickPairSender(index, created = false)
+    }
+
+    val index = when (kind) {
+        QuickPairKind.LOCAL -> Natives.makeHomeSender()
+        QuickPairKind.HYBRID -> Natives.makeICESender()
+    }
+    if (index >= 0) {
+        tk.glucodata.CloneSensorRegistry.setReceptionEnabled(true)
+        refreshMirrorNetworking(context, reset = false)
+    }
+    return QuickPairSender(index, created = index >= 0)
+}
+
+private fun cleanupAnnouncementSender(context: Context, session: ClonePairingSession): Boolean {
+    if (!deleteAnnouncementSender(session, session.created, session.kind)) return false
+    val cloneEnabled = isCloneEnabled(readMirrorConnectionSnapshots())
+    tk.glucodata.CloneSensorRegistry.setReceptionEnabled(cloneEnabled)
+    if (!cloneEnabled) finishCloneReceptionDisable()
+    refreshMirrorNetworking(context)
+    return true
+}
+
+/** What the "Show code" window is offering: one sender, shown as a QR code and announced on the Wi-Fi. */
+private data class ClonePairingSession(
+    val kind: QuickPairKind,
+    val index: Int,
+    val label: String?,
+    val created: Boolean,
+    val json: String,
+    val announced: Boolean,
+    /** Generated per sender, unlike the label (every Wi-Fi-only sender is "Local Clone"). */
+    val password: String?,
+)
+
+/** The session's connection, wherever deleting an earlier one has moved it. */
+private fun findPairingConnection(session: ClonePairingSession): MirrorConnectionSnapshot? {
+    val connections = readMirrorConnectionSnapshots()
+    if (session.password.isNullOrEmpty()) {
+        return connections.firstOrNull { it.index == session.index && it.label == session.label }
+    }
+    return connections.firstOrNull { Natives.getbackuppassword(it.index) == session.password }
+}
+
+/** Whether importing [payload] would replace this phone's relay settings with different ones. */
+private fun mirrorJsonChangesNetworkSettings(context: Context, payload: String): Boolean = runCatching {
+    val json = parseMirrorQrJson(payload)
+    val turn = parseHybridQrTurnConfig(json)
+    val ice = parseHybridQrIceConfig(json, turn)
+    val turnChanges = turn != null && (
+        Natives.TurnServerNR() <= 0 || turn != HybridQrTurnConfig(
+            Natives.getTurnHost(0).orEmpty(),
+            Natives.getTurnPort(0),
+            Natives.getTurnUser(0).orEmpty(),
+            Natives.getTurnPassword(0).orEmpty(),
+        )
+    )
+    val current = CloneIceNetworkConfigStore.load(context)
+    val iceChanges = ice != null && (
+        ice.rendezvousHost != current.rendezvousHost ||
+            ice.rendezvousPort != current.rendezvousPort ||
+            ice.useTurnForStun != current.useTurnForStun ||
+            ice.verifyRendezvousCertificate != current.verifyRendezvousCertificate ||
+            ice.useLocalDiscovery != current.useLocalDiscovery
+    )
+    turnChanges || iceChanges
+}.getOrDefault(true)
+
+private fun mirrorJsonIceLabel(json: String): String? =
+    runCatching { org.json.JSONObject(json).optString("ICElabel") }.getOrNull()?.takeIf { it.isNotBlank() }
+
 // ── Main Screen ──────────────────────────────────────────────────────────────
 
 @Composable
@@ -160,32 +449,115 @@ fun MirrorSettingsScreen(navController: NavController) {
     val context = LocalContext.current
     var triggerRefresh by remember { mutableIntStateOf(0) }
     var mirrors by remember { mutableStateOf(emptyList<MirrorItemData>()) }
-    var showMyQR by remember { mutableStateOf<String?>(null) }
-
-    // mDNS
+    // "Show code": this phone is announced on the Wi-Fi only while the window is open.
     val mdnsManager = remember { MDnsManager(context) }
-    var isBroadcasting by remember { mutableStateOf(false) }
-    var broadcastSenderIdx by remember { mutableIntStateOf(-1) } // index of the sender entry on master
+    val deviceName = android.os.Build.MODEL ?: "Device"
+    var pairMode by remember { mutableStateOf<ClonePairMode?>(null) }
+    var pairing by remember { mutableStateOf<ClonePairingSession?>(null) }
+    var pairingConnected by remember { mutableStateOf(false) }
     var discoveredMirrors by remember { mutableStateOf(emptyList<DiscoveredMirror>()) }
 
     // Pending states
+    // The connections there were before Get readings added one, so its card can be found and
+    // brought into view.
+    var revealAfter by remember { mutableStateOf<Set<Int>?>(null) }
     var scannedQrPayload by remember { mutableStateOf<String?>(null) }
     var pendingNearby by remember { mutableStateOf<DiscoveredMirror?>(null) }
 
     // Edit sheet state
     var editSheetPos by remember { mutableStateOf<Int?>(null) }
+    var historyRecoveryMirror by remember { mutableStateOf<MirrorItemData?>(null) }
+    var cloneTransitionDesired by remember {
+        mutableStateOf(CloneHostTransitionRunner.desiredEnabled())
+    }
+    var backgroundLivenessEnabled by remember {
+        mutableStateOf(tk.glucodata.CloneBackgroundLiveness.isEnabled())
+    }
 
-    LaunchedEffect(triggerRefresh) { mirrors = getMirrorsList() }
+    val latestPairing by rememberUpdatedState(pairing)
+
+    // Native ICE state changes independently of Compose. Keep the visible
+    // connection cards current while this screen is open.
+    LaunchedEffect(triggerRefresh) {
+        while (true) {
+            mirrors = getMirrorsList()
+            cloneTransitionDesired = CloneHostTransitionRunner.desiredEnabled()
+            delay(1_000)
+        }
+    }
 
     DisposableEffect(Unit) {
-        mdnsManager.discoverServices { mirror ->
-            if (discoveredMirrors.none { it.ip == mirror.ip }) {
-                discoveredMirrors = discoveredMirrors + mirror
-            }
-        }
+        mdnsManager.discoverServices(
+            onServiceFound = { mirror ->
+                // A phone that reopens its window may announce a different code; keep the newest.
+                discoveredMirrors = discoveredMirrors.filterNot { it.name == mirror.name } + mirror
+            },
+            onServiceLost = { name ->
+                discoveredMirrors = discoveredMirrors.filterNot { it.name == name }
+            },
+        )
         onDispose {
             mdnsManager.stopDiscovery()
-            if (isBroadcasting) mdnsManager.unregisterService()
+            if (latestPairing?.announced == true) mdnsManager.unregisterService()
+        }
+    }
+
+    fun stopAnnouncing() {
+        if (pairing?.announced == true) mdnsManager.unregisterService()
+        pairing = pairing?.copy(announced = false)
+    }
+
+    fun startPairing(kind: QuickPairKind) {
+        val previous = pairing
+        stopAnnouncing()
+        // Switching between "Any network" and "This Wi-Fi only" should not leave the unused
+        // code behind as a connection.
+        if (previous != null && previous.kind != kind) cleanupAnnouncementSender(context, previous)
+        val sender = ensureQuickPairSender(context, kind)
+        val index = sender.index
+        if (index < 0) {
+            pairing = null
+            pairMode = null
+            Toast.makeText(context, context.getString(R.string.mirror_error_with_code, index), Toast.LENGTH_SHORT).show()
+            return
+        }
+        val json = Natives.getbackJson(index) ?: ""
+        val port = Natives.getbackuphostport(index)?.toIntOrNull() ?: 8795
+        val password = Natives.getbackuppassword(index)
+        pairingConnected = false
+        pairing = ClonePairingSession(
+            kind = kind,
+            index = index,
+            label = Natives.getbackuplabel(index),
+            password = password,
+            created = sender.created,
+            json = json,
+            // The same code as the QR, relay settings included, so a phone that joins over the
+            // Wi-Fi can still reach this one away from it. Announced only while Send is open.
+            announced = json.isNotEmpty() && mdnsManager.registerService(deviceName, port, json) {
+                if (pairing?.password == password) pairing = pairing?.copy(announced = false)
+            },
+        )
+        triggerRefresh++
+    }
+
+    // A new sender stays pending until the other phone completes its first handshake.
+    LaunchedEffect(pairing?.index, pairing?.label) {
+        val session = pairing ?: return@LaunchedEffect
+        while (!pairingConnected) {
+            delay(1_000)
+            val connection = findPairingConnection(session)
+            if (connection == null || connection.isDeactivated) {
+                // Its card was deleted or disabled: the code on screen can no longer deliver readings.
+                stopAnnouncing()
+                pairing = null
+                pairMode = null
+                return@LaunchedEffect
+            }
+            if (!connection.isPending) {
+                pairingConnected = true
+                stopAnnouncing()
+            }
         }
     }
 
@@ -240,251 +612,203 @@ fun MirrorSettingsScreen(navController: NavController) {
     if (scannedQrPayload != null) {
         AlertDialog(
             onDismissRequest = { scannedQrPayload = null },
-            icon = { Icon(Icons.Filled.Link, contentDescription = null) },
+            icon = { Icon(Symbols.LinkFilled, contentDescription = null) },
             title = { Text(stringResource(R.string.mirror_connect_device_title)) },
-            text = { Text(stringResource(R.string.mirror_connect_qr_message)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.mirror_connect_qr_message))
+                    if (mirrorJsonChangesNetworkSettings(context, scannedQrPayload!!)) {
+                        Text(
+                            stringResource(R.string.mirror_connect_qr_turn_message),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            },
             confirmButton = {
                 Button(onClick = {
-                    if (injectMirrorJson(scannedQrPayload!!, context)) triggerRefresh++
+                    if (injectMirrorJson(scannedQrPayload!!, context)) {
+                        triggerRefresh++
+                        revealAfter = mirrors.map { it.index }.toSet()
+                    }
                     scannedQrPayload = null
-                }) { Text(stringResource(R.string.mirror_connect_action)) }
+                },
+                        shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.ContentPadding) { Text(stringResource(R.string.mirror_connect_action)) }
             },
-            dismissButton = { OutlinedButton(onClick = { scannedQrPayload = null }) { Text(stringResource(R.string.cancel)) } }
+            dismissButton = { OutlinedButton(onClick = { scannedQrPayload = null }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.ContentPadding) { Text(stringResource(R.string.cancel)) } }
         )
     }
 
+    fun getReadings(device: DiscoveredMirror) {
+        if (injectMirrorJson(device.mirrorJson, context)) {
+            discoveredMirrors = discoveredMirrors.filterNot { it.name == device.name }
+            triggerRefresh++
+            revealAfter = mirrors.map { it.index }.toSet()
+        }
+    }
+
+    // Asks only when accepting would change the relay settings other Hybrid connections rely on.
     if (pendingNearby != null) {
         val device = pendingNearby!!
         AlertDialog(
             onDismissRequest = { pendingNearby = null },
-            icon = { Icon(Icons.Filled.Wifi, contentDescription = null) },
+            icon = { Icon(Symbols.WifiFilled, contentDescription = null) },
             title = { Text(stringResource(R.string.mirror_connect_nearby_title, device.name)) },
-            text = { Text(stringResource(R.string.mirror_connect_nearby_message, device.ip, device.port, device.name)) },
+            text = { Text(stringResource(R.string.mirror_connect_qr_turn_message)) },
             confirmButton = {
-                Button(onClick = {
-                    // Use injectMirrorJson — same code path as QR scanning
-                    if (device.mirrorJson.isNotEmpty()) {
-                        if (injectMirrorJson(device.mirrorJson, context)) triggerRefresh++
-                    } else {
-                        Toast.makeText(context, context.getString(R.string.mirror_connection_data_missing), Toast.LENGTH_SHORT).show()
-                    }
-                    pendingNearby = null
-                }) { Text(stringResource(R.string.mirror_connect_action)) }
+                Button(
+                    onClick = { getReadings(device); pendingNearby = null },
+                    shapes = ButtonDefaults.shapes(),
+                    contentPadding = ButtonDefaults.ContentPadding,
+                ) { Text(stringResource(R.string.mirror_connect_action)) }
             },
-            dismissButton = { OutlinedButton(onClick = { pendingNearby = null }) { Text(stringResource(R.string.cancel)) } }
-        )
-    }
-
-    if (showMyQR != null) {
-        AlertDialog(
-            onDismissRequest = { showMyQR = null },
-            title = { Text(stringResource(R.string.auto_qr)) },
-            text = {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                    Text(stringResource(R.string.scan_with_follower), style = MaterialTheme.typography.bodyMedium)
-                    Spacer(Modifier.height(16.dp))
-                    QRCodeImage(showMyQR!!)
-                }
-            },
-            confirmButton = { Button(onClick = { showMyQR = null }) { Text(stringResource(R.string.close)) } }
+            dismissButton = { OutlinedButton(onClick = { pendingNearby = null }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.ContentPadding) { Text(stringResource(R.string.cancel)) } }
         )
     }
 
     // ── Content ──────────────────────────────────────────────────────────
 
-    Scaffold(
-        contentWindowInsets = WindowInsets(0.dp),
-        topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.sync)) },
-                navigationIcon = {
-                    IconButton(onClick = { navController.popBackStack() }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null)
-                    }
-                },
-                actions = {
-                    IconButton(onClick = {
-                        Natives.resetnetwork()
-                        tk.glucodata.Applic.wakemirrors()
-                        Toast.makeText(context, context.getString(R.string.reinit_progress), Toast.LENGTH_SHORT).show()
-                        triggerRefresh++
-                    }) {
-                        Icon(Icons.Filled.Refresh, contentDescription = stringResource(R.string.mirror_reconnect_all))
-                    }
-                }
-            )
+    val cloneConnections = mirrors.filterNot { it.isWearOs }
+    // Its place among the connection items: the section label, then one card per connection.
+    val revealConnection = revealAfter?.let { before ->
+        mirrors.indexOfFirst { it.index !in before }.takeIf { it >= 0 }?.plus(1)
+    }
+    // A Get that only updated a connection it already had adds no card; stop looking.
+    LaunchedEffect(revealAfter) {
+        if (revealAfter != null) {
+            delay(10_000)
+            revealAfter = null
         }
-    ) { padding ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            // ── QR Row ───────────────────────────────────────────────
-            item(key = "qr_section") {
-                SectionLabel(stringResource(R.string.mirror_quick_pair), topPadding = 8.dp)
+    }
+    // Hide a sharing phone this one already follows.
+    val followedIceLabels = mirrors.mapNotNull { it.iceLabel }.toSet()
+    CloneSettingsContent(
+        cloneEnabled = cloneTransitionDesired ?: cloneConnections.any { !it.isDeactivated },
+        controlsEnabled = cloneConnections.isNotEmpty() && !CloneHostTransitionRunner.isRunning(),
+        hasConnections = cloneConnections.isNotEmpty(),
+        listsConnections = mirrors.isNotEmpty(),
+        backgroundLiveness = backgroundLivenessEnabled,
+        pairMode = pairMode,
+        send = pairing?.let { CloneSendState(it.kind, it.json, it.announced, pairingConnected) },
+        deviceName = deviceName,
+        revealConnection = revealConnection,
+        onConnectionRevealed = { revealAfter = null },
+        nearbyDevices = discoveredMirrors.filter { device ->
+            device.mirrorJson.isNotEmpty() && mirrorJsonIceLabel(device.mirrorJson) !in followedIceLabels
+        },
+        onBack = { navController.popBackStack() },
+        onRefresh = {
+            Natives.resetnetwork()
+            tk.glucodata.Applic.wakemirrors()
+            Toast.makeText(context, context.getString(R.string.reinit_progress), Toast.LENGTH_SHORT).show()
+            triggerRefresh++
+        },
+        onMasterChanged = { enabled ->
+            // Close the receiver gate before native host shutdown;
+            // perform potentially blocking libjuice teardown away
+            // from Android's input-dispatch thread.
+            val started = CloneHostTransitionRunner.start(
+                connectionIndices = {
+                    cloneConnectionIndices(readMirrorConnectionSnapshots())
+                },
+                deactivated = !enabled,
+                cloneEnabledAfterTransition = enabled,
+                beforeNative = {
+                    tk.glucodata.CloneSensorRegistry.setReceptionEnabled(enabled)
+                },
+                afterNative = {
+                    if (!enabled) finishCloneReceptionDisable()
+                },
+                onFinished = {
+                    refreshMirrorNetworking(context)
+                    cloneTransitionDesired = null
+                    triggerRefresh++
+                },
+            )
+            if (started) {
+                cloneTransitionDesired = enabled
             }
-            item(key = "qr_share") {
-                SettingsItem(
-                    title = stringResource(R.string.mirror_share_my_qr),
-                    subtitle = stringResource(R.string.mirror_share_my_qr_desc),
-                    icon = Icons.Outlined.QrCode,
-                    iconTint = MaterialTheme.colorScheme.tertiary,
-                    position = CardPosition.TOP,
-                    onClick = {
-                        val idx = Natives.makeHomeSender()
-                        if (idx >= 0) {
-                            showMyQR = Natives.getbackJson(idx)
-                            triggerRefresh++
-                        } else {
-                            Toast.makeText(context, context.getString(R.string.mirror_error_with_code, idx), Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                )
-            }
-            item(key = "qr_share_relay") {
-                SettingsItem(
-                    title = stringResource(R.string.mirror_share_relay_qr),
-                    subtitle = stringResource(R.string.mirror_share_relay_qr_desc),
-                    icon = Icons.Filled.Cloud,
-                    iconTint = MaterialTheme.colorScheme.tertiary,
-                    position = CardPosition.MIDDLE,
-                    onClick = {
-                        val idx = Natives.makeICESender()
-                        if (idx >= 0) {
-                            showMyQR = Natives.getbackJson(idx)
-                            triggerRefresh++
-                        } else {
-                            Toast.makeText(context, context.getString(R.string.mirror_error_with_code, idx), Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                )
-            }
-            item(key = "qr_scan") {
-                SettingsItem(
-                    title = stringResource(R.string.scan_qr_button),
-                    subtitle = stringResource(R.string.mirror_scan_qr_desc),
-                    icon = Icons.Outlined.QrCodeScanner,
-                    iconTint = MaterialTheme.colorScheme.tertiary,
-                    position = CardPosition.BOTTOM,
-                    onClick = { launchScanner() }
-                )
-            }
-
-            // ── Local Network ────────────────────────────────────────
-            item(key = "network_section") {
-                SectionLabel(stringResource(R.string.mirror_local_network))
-            }
-            item(key = "broadcast") {
-                SettingsSwitchItem(
-                    title = stringResource(R.string.mirror_broadcast_network),
-                    subtitle = stringResource(R.string.mirror_broadcast_network_desc),
-                    icon = Icons.Filled.CellTower,
-                    iconTint = MaterialTheme.colorScheme.tertiary,
-                    checked = isBroadcasting,
-                    position = CardPosition.SINGLE,
-                    onCheckedChange = { checked ->
-                        isBroadcasting = checked
-                        if (checked) {
-                            // Create a sender entry so master actually listens
-                            val idx = Natives.makeHomeSender()
-                            if (idx >= 0) {
-                                broadcastSenderIdx = idx
-                                triggerRefresh++
-                                val senderPort = Natives.getbackuphostport(idx)?.toIntOrNull() ?: 8795
-                                // Get the full JSON (same data as QR code) for the follower
-                                val mirrorJson = Natives.getbackJson(idx) ?: ""
-                                mdnsManager.registerService(
-                                    android.os.Build.MODEL ?: "Device",
-                                    senderPort,
-                                    mirrorJson
-                                )
-                            } else {
-                                mdnsManager.registerService(android.os.Build.MODEL ?: "Device")
-                            }
-                        } else {
-                            mdnsManager.unregisterService()
-                        }
-                    }
-                )
-            }
-            if (discoveredMirrors.isNotEmpty()) {
-                items(discoveredMirrors, key = { it.ip }) { device ->
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = { pendingNearby = device },
-                        shape = cardShape(CardPosition.SINGLE),
-                        color = MaterialTheme.colorScheme.tertiaryContainer
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(Icons.Filled.Wifi, contentDescription = null, tint = MaterialTheme.colorScheme.onTertiaryContainer, modifier = Modifier.size(24.dp))
-                            Spacer(Modifier.width(16.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(device.name, style = MaterialTheme.typography.titleSmall)
-                                Text("${device.ip}:${device.port}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.7f))
-                            }
-                            Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.5f))
-                        }
-                    }
-                }
-            }
-
-            // ── Relay ────────────────────────────────────────────────
-            item(key = "relay_section") {
-                SectionLabel(stringResource(R.string.mirror_relay))
-            }
-            item(key = "turn") {
-                SettingsItem(
-                    title = stringResource(R.string.turnserver),
-                    subtitle = stringResource(R.string.mirror_turn_server_desc),
-                    icon = Icons.Filled.Cloud,
-                    iconTint = MaterialTheme.colorScheme.tertiary,
-                    showArrow = true,
-                    position = CardPosition.SINGLE,
-                    onClick = { navController.navigate("settings/turnserver") }
-                )
-            }
-
-            // ── Connections ──────────────────────────────────────────
-            item(key = "connections_section") {
-                Row(Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 12.dp, start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(R.string.mirror_connections), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.weight(1f))
-                    IconButton(onClick = { editSheetPos = -1 }) {
-                        Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.add_connection), tint = MaterialTheme.colorScheme.primary)
-                    }
-                }
-            }
-
-            if (mirrors.isEmpty()) {
-                item(key = "empty_msg") {
-                    Surface(Modifier.fillMaxWidth(), shape = cardShape(CardPosition.SINGLE), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                        Text(stringResource(R.string.mirror_no_connections), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(16.dp))
-                    }
-                }
+        },
+        onPairMode = { mode ->
+            pairMode = mode
+            if (mode == ClonePairMode.SEND) {
+                if (pairing == null) startPairing(QuickPairKind.HYBRID)
             } else {
-                items(mirrors, key = { it.index }) { mirror ->
-                    MirrorConnectionCard(
-                        mirror = mirror,
-                        onEdit = { editSheetPos = mirror.index },
-                        onToggle = {
-                            Natives.setHostDeactivated(mirror.index, !mirror.isDeactivated)
-                            Natives.resetnetwork()
-                            tk.glucodata.Applic.wakemirrors()
-                            triggerRefresh++
-                        },
-                        onShowQR = { mirror.index },
-                        onDelete = {
-                            Natives.deletebackuphost(mirror.index)
-                            Natives.resetnetwork()
-                            tk.glucodata.Applic.wakemirrors()
-                            triggerRefresh++
+                stopAnnouncing()
+                pairing = null
+            }
+        },
+        onSendKind = { kind -> startPairing(kind) },
+        onScan = { launchScanner() },
+        onConnectNearby = { device ->
+            val othersRelyOnSettings = mirrors.any { it.isIce && !it.isWearOs }
+            if (othersRelyOnSettings && mirrorJsonChangesNetworkSettings(context, device.mirrorJson)) {
+                pendingNearby = device
+            } else {
+                getReadings(device)
+            }
+        },
+        onBackgroundChanged = { enabled ->
+            backgroundLivenessEnabled = enabled
+            tk.glucodata.CloneBackgroundLiveness.setEnabled(enabled)
+        },
+        onNetworkSettings = { navController.navigate("settings/turnserver") },
+        onAddManually = { editSheetPos = -1 },
+    ) {
+        // ── Connections ──────────────────────────────────────────
+        if (mirrors.isNotEmpty()) {
+            item(key = "connections_section") { SectionLabel(stringResource(R.string.mirror_connections)) }
+            items(mirrors, key = { "connection_${it.index}" }) { mirror ->
+                MirrorConnectionCard(
+                    mirror = mirror,
+                    // Cards stand apart; the list's own gap joins grouped rows.
+                    modifier = Modifier.padding(
+                        top = if (mirror === mirrors.first()) 0.dp else DeviceCardGap - CloneListGap
+                    ),
+                    controlsEnabled = !CloneHostTransitionRunner.isRunning(),
+                    onEdit = { editSheetPos = mirror.index },
+                    onToggle = toggle@{
+                        val enabledAfterToggle = mirror.isDeactivated || cloneConnections.any {
+                            it.index != mirror.index && !it.isDeactivated
                         }
-                    )
-                }
+                        val started = CloneHostTransitionRunner.start(
+                            connectionIndices = { listOf(mirror.index) },
+                            deactivated = !mirror.isDeactivated,
+                            cloneEnabledAfterTransition = enabledAfterToggle,
+                            beforeNative = {
+                                tk.glucodata.CloneSensorRegistry.setReceptionEnabled(enabledAfterToggle)
+                            },
+                            afterNative = {
+                                if (!enabledAfterToggle) finishCloneReceptionDisable()
+                            },
+                            onFinished = {
+                                refreshMirrorNetworking(context)
+                                cloneTransitionDesired = null
+                                triggerRefresh++
+                            },
+                        )
+                        if (started) {
+                            cloneTransitionDesired = enabledAfterToggle
+                        }
+                    },
+                    onShowQR = { mirror.index },
+                    onSendHistory = { historyRecoveryMirror = mirror },
+                    onDelete = delete@{
+                        if (CloneHostTransitionRunner.isRunning()) return@delete
+                        val enabledAfterDelete = cloneConnections.any {
+                            it.index != mirror.index && !it.isDeactivated
+                        }
+                        tk.glucodata.CloneSensorRegistry.setReceptionEnabled(enabledAfterDelete)
+                        Natives.deletebackuphost(mirror.index)
+                        if (!enabledAfterDelete) {
+                            finishCloneReceptionDisable()
+                        }
+                        refreshMirrorNetworking(context)
+                        triggerRefresh++
+                    }
+                )
             }
         }
     }
@@ -499,150 +823,302 @@ fun MirrorSettingsScreen(navController: NavController) {
             onDismiss = { editSheetPos = null; triggerRefresh++ }
         )
     }
+
+    historyRecoveryMirror?.let { mirror ->
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        CloneHistoryRecoverySheet(
+            mirror = mirror,
+            sheetState = sheetState,
+            onDismiss = { historyRecoveryMirror = null },
+        )
+    }
 }
 
 // ── Connection Card (expandable) ─────────────────────────────────────────────
 
 @Composable
+internal fun mirrorConnectionDisplayLabel(storedLabel: String?): String? =
+    localizedMirrorConnectionLabel(
+        storedLabel,
+        stringResource(R.string.mirror_default_local_label),
+        stringResource(R.string.mirror_default_hybrid_label)
+    )
+
+@Composable
 fun MirrorConnectionCard(
     mirror: MirrorItemData,
+    controlsEnabled: Boolean = true,
     onEdit: () -> Unit,
     onToggle: () -> Unit,
     onShowQR: () -> Unit,
-    onDelete: () -> Unit
+    onSendHistory: () -> Unit,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var expanded by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var qrContent by remember { mutableStateOf<String?>(null) }
     var cardTestState by remember { mutableStateOf(ConnTestState.IDLE) }
-    val chevronRotation by animateFloatAsState(if (expanded) 180f else 0f, label = "chevron")
-    LaunchedEffect(expanded) { if (!expanded) cardTestState = ConnTestState.IDLE }
-
-    if (qrContent != null) {
-        AlertDialog(
-            onDismissRequest = { qrContent = null },
-            title = { Text(mirror.label ?: context.getString(R.string.connection_number, mirror.index)) },
-            text = {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
-                    QRCodeImage(qrContent!!)
-                }
-            },
-            confirmButton = { Button(onClick = { qrContent = null }) { Text(stringResource(R.string.close)) } }
-        )
-    }
+    val displayLabel = mirrorConnectionDisplayLabel(mirror.label)
 
     if (showDeleteConfirm) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
-            icon = { Icon(Icons.Filled.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+            icon = { Icon(Symbols.DeleteFilled, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
             title = { Text(stringResource(R.string.mirror_delete_connection_title)) },
-            text = { Text(stringResource(R.string.mirror_delete_connection_message, mirror.label ?: mirror.names?.firstOrNull() ?: stringResource(R.string.connection_label))) },
+            text = { Text(stringResource(R.string.mirror_delete_connection_message, displayLabel ?: mirror.names?.firstOrNull() ?: stringResource(R.string.connection_label))) },
             confirmButton = {
                 Button(
                     onClick = { onDelete(); showDeleteConfirm = false },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                    enabled = controlsEnabled,
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    shapes = ButtonDefaults.shapes(),
+                    contentPadding = ButtonDefaults.ContentPadding
                 ) { Text(stringResource(R.string.delete)) }
             },
-            dismissButton = { OutlinedButton(onClick = { showDeleteConfirm = false }) { Text(stringResource(R.string.cancel)) } }
+            dismissButton = { OutlinedButton(onClick = { showDeleteConfirm = false }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.ContentPadding) { Text(stringResource(R.string.cancel)) } }
         )
     }
 
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = cardShape(CardPosition.SINGLE),
-        color = if (mirror.isDeactivated) MaterialTheme.colorScheme.surfaceContainerLow else MaterialTheme.colorScheme.surfaceContainerHigh
-    ) {
-        Column {
-            Row(
-                modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        mirror.label?.takeIf { it.isNotEmpty() } ?: mirror.names?.firstOrNull() ?: context.getString(R.string.connection_number, mirror.index),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = if (mirror.isDeactivated) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f) else Color.Unspecified
-                    )
-                    val sub = if (mirror.isDeactivated) stringResource(R.string.deactivated)
-                    else if (!mirror.port.isNullOrEmpty()) ":${mirror.port}" else null
-                    if (sub != null) Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                Icon(Icons.Filled.ExpandMore, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.graphicsLayer { rotationZ = chevronRotation })
-            }
+    val active = !mirror.isDeactivated
+    var detailsOpen by rememberSaveable(mirror.index) { mutableStateOf(false) }
+    val connected = mirror.cloneTransport == CloneTransport.LOCAL_ICE || mirror.cloneTransport == CloneTransport.TURN
+    val testHost = mirror.names?.firstOrNull()?.takeIf { it.isNotBlank() }
+    val title = displayLabel?.takeIf { it.isNotEmpty() } ?: mirror.names?.firstOrNull()
+        ?: context.getString(R.string.connection_number, mirror.index)
 
-            AnimatedVisibility(visible = expanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-                Column {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    if (!mirror.isDeactivated) {
-                        AndroidView<TextView>(
-                            factory = { ctx -> TextView(ctx).apply { textSize = 13f } },
-                            update = {
-                                it.text = if (Build.VERSION.SDK_INT >= 24) {
-                                    Html.fromHtml(mirror.status, Html.FROM_HTML_MODE_LEGACY)
-                                } else {
-                                    @Suppress("DEPRECATION")
-                                    Html.fromHtml(mirror.status)
-                                }
-                            },
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                        )
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        TextButton(onClick = { showDeleteConfirm = true }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
-                            Text(stringResource(R.string.delete))
-                        }
-                        TextButton(onClick = onToggle) {
-                            Text(if (mirror.isDeactivated) stringResource(R.string.enable) else stringResource(R.string.disable))
-                        }
-                        TextButton(onClick = { qrContent = Natives.getbackJson(mirror.index) }) {
-                            Text(stringResource(R.string.qr))
-                        }
-                        val testHost = mirror.names?.firstOrNull()?.takeIf { it.isNotBlank() }
-                        if (testHost != null) {
-                            TextButton(
-                                onClick = {
-                                    cardTestState = ConnTestState.TESTING
-                                    scope.launch {
-                                        val portInt = mirror.port?.toIntOrNull() ?: 8795
-                                        cardTestState = if (testJugglucoConnection(testHost, portInt))
-                                            ConnTestState.SUCCESS else ConnTestState.FAILURE
-                                    }
-                                },
-                                enabled = cardTestState != ConnTestState.TESTING,
-                                colors = ButtonDefaults.textButtonColors(
-                                    contentColor = when (cardTestState) {
-                                        ConnTestState.SUCCESS -> Color(0xFF4CAF50)
-                                        ConnTestState.FAILURE -> MaterialTheme.colorScheme.error
-                                        else -> MaterialTheme.colorScheme.primary
-                                    }
-                                )
-                            ) {
-                                if (cardTestState == ConnTestState.TESTING) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(12.dp),
-                                        strokeWidth = 1.5.dp,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                }
-                                Text(stringResource(R.string.test))
+    // The state belongs under the name, as on the sensor card. A plain TCP link reports no live
+    // state, so it says nothing there until it is paused.
+    val status = when {
+        !active -> stringResource(R.string.deactivated)
+        mirror.isIce -> stringResource(CloneTransportPresentation.statusTextRes(mirror.cloneTransport))
+        else -> null
+    }
+    val diagnostics = if (mirror.isIce) CloneConnectionDiagnostics(mirror) else emptyList()
+    // What is checked most stays in view: how a Hybrid link travels (once it has a route) and
+    // which server it meets the other phone through; for TCP, where it goes.
+    val routeShown = connected && active
+    val report = remember(mirror.status) { CloneIceReport.parse(mirror.status) }
+    val otherPhone = report.remote?.takeIf { routeShown }
+        ?.let { DeviceDetail(stringResource(R.string.clone_other_phone), it) }
+    val connectedSince = report.connectedAtMs?.takeIf { routeShown }?.let { at ->
+        DeviceDetail(
+            stringResource(R.string.clone_connected_since),
+            DateUtils.formatDateTime(
+                context,
+                at,
+                if (DateUtils.isToday(at)) DateUtils.FORMAT_SHOW_TIME
+                else DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_ABBREV_MONTH,
+            ),
+        )
+    }
+    // Connected, the card names what only this link has: how it travels, the other phone's
+    // address and since when. Until then, where it is looking for the other phone.
+    val glance = if (mirror.isIce) {
+        if (routeShown) listOfNotNull(diagnostics[0], otherPhone, connectedSince)
+        else listOf(diagnostics[2])
+    } else {
+        listOfNotNull(
+            testHost?.let { DeviceDetail(stringResource(R.string.sensor_address), it) },
+            mirror.port?.takeIf { it.isNotEmpty() }?.let { DeviceDetail(stringResource(R.string.port), it) },
+        )
+    }
+    // Everything else in the same table, on a tap. While reconnecting the route only repeats the
+    // status, so it is left out.
+    val details = if (mirror.isIce) {
+        val shown = if (routeShown) setOf(0) else setOf(0, 2)
+        diagnostics.filterIndexed { i, _ -> i !in shown } + listOfNotNull(
+            report.local?.takeIf { routeShown }?.let { DeviceDetail(stringResource(R.string.clone_this_phone), it) },
+            report.phase?.let { DeviceDetail(stringResource(R.string.clone_phase), it) },
+            report.state?.let { DeviceDetail(stringResource(R.string.clone_ice_state), it) },
+        )
+    } else {
+        emptyList()
+    }
+
+    DeviceCard(
+        title = title,
+        modifier = modifier,
+        active = active,
+        status = status,
+        statusIcon = when {
+            !active -> Symbols.LinkOffFilled
+            connected -> Symbols.LinkFilled
+            mirror.isIce -> Symbols.SyncFilled
+            else -> null
+        },
+        glance = glance,
+        details = details,
+        detailsContent = if ((active && mirror.status.isNotBlank()) || (active && testHost != null)) {
+            {
+                if (active && mirror.status.isNotBlank()) {
+                    // Phase, addresses, state and connect time are rows above; the rest of the
+                    // engine's report (label, what it sends, its threads) stays as written.
+                    CloneNativeStatus(
+                        if (mirror.isIce) mirror.status.substringBefore("<p><b>Phase</b>") else mirror.status
+                    )
+                }
+                if (active && testHost != null) {
+                    OutlinedButton(
+                        onClick = {
+                            cardTestState = ConnTestState.TESTING
+                            scope.launch {
+                                val portInt = mirror.port?.toIntOrNull() ?: 8795
+                                cardTestState = if (testJugglucoConnection(testHost, portInt))
+                                    ConnTestState.SUCCESS else ConnTestState.FAILURE
                             }
+                        },
+                        enabled = cardTestState != ConnTestState.TESTING,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        shapes = ButtonDefaults.shapes(),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = when (cardTestState) {
+                                ConnTestState.SUCCESS -> StatusPalette.success()
+                                ConnTestState.FAILURE -> MaterialTheme.colorScheme.error
+                                else -> MaterialTheme.colorScheme.primary
+                            },
+                        ),
+                        contentPadding = ButtonDefaults.ButtonWithIconContentPadding,
+                    ) {
+                        if (cardTestState == ConnTestState.TESTING) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(
+                                when (cardTestState) {
+                                    ConnTestState.SUCCESS -> Symbols.CheckCircleFilled
+                                    ConnTestState.FAILURE -> Symbols.Error
+                                    else -> Symbols.NetworkCheckFilled
+                                },
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
                         }
-                        TextButton(onClick = onEdit) {
-                            Text(stringResource(R.string.edit))
-                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.test))
                     }
                 }
             }
-        }
-    }
+        } else {
+            null
+        },
+        detailsOpen = detailsOpen,
+        onDetailsOpenChange = { detailsOpen = it },
+        headerAction = {
+            DevicePauseButton(
+                paused = !active,
+                pauseLabel = stringResource(R.string.disable),
+                resumeLabel = stringResource(R.string.enable),
+                onClick = onToggle,
+                enabled = controlsEnabled,
+            )
+        },
+        actions = listOf(
+            DeviceAction(
+                label = stringResource(R.string.qr_code),
+                icon = Symbols.QrCode,
+                tone = if (qrContent != null) DeviceActionTone.Selected else DeviceActionTone.Neutral,
+                onClick = { qrContent = if (qrContent == null) Natives.getbackJson(mirror.index) else null },
+            ),
+            DeviceAction(
+                label = stringResource(R.string.edit),
+                icon = Symbols.EditFilled,
+                enabled = controlsEnabled,
+                onClick = onEdit,
+            ),
+            DeviceAction(
+                label = stringResource(R.string.delete),
+                icon = Symbols.DeleteFilled,
+                tone = DeviceActionTone.Destructive,
+                enabled = controlsEnabled,
+                onClick = { showDeleteConfirm = true },
+            ),
+        ),
+        extra = {
+            AnimatedVisibility(visible = qrContent != null) {
+                BoxWithConstraints(Modifier.fillMaxWidth().padding(top = 16.dp), contentAlignment = Alignment.Center) {
+                    val qrSize = minOf(maxWidth, 320.dp)
+                    QRCodeImage(
+                        qrContent.orEmpty(),
+                        with(LocalDensity.current) { qrSize.roundToPx() },
+                        Modifier
+                            .size(qrSize)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color.White),
+                    )
+                }
+            }
+            // A task this link alone offers, under the controls every link has.
+            if (mirror.canSendHistory) {
+                Spacer(Modifier.height(8.dp))
+                FilledTonalButton(
+                    onClick = onSendHistory,
+                    enabled = controlsEnabled,
+                    modifier = Modifier.fillMaxWidth(),
+                    shapes = ButtonDefaults.shapes(),
+                    contentPadding = ButtonDefaults.ButtonWithIconContentPadding,
+                ) {
+                    Icon(Symbols.HistoryFilled, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.clone_history_recovery), maxLines = 1)
+                }
+            }
+        },
+    )
 }
+
+/** The native engine's own status report. Its HTML title repeats the card title at h1 size, so it is flattened to bold. */
+@Composable
+private fun CloneNativeStatus(statusHtml: String) {
+    val text = remember(statusHtml) {
+        val html = AnnotatedString.fromHtml(
+            statusHtml
+                .replace(Regex("<h\\d>"), "<b>")
+                .replace(Regex("</h\\d>"), "</b><br>")
+        )
+        // The closing paragraph leaves blank lines that would pad the panel's bottom edge.
+        html.subSequence(0, html.text.trimEnd().length)
+    }
+    // Already on the details panel's tone: the report is plain text, not a box inside a box.
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+/** The Hybrid link's route first, then how it found the other phone and through which servers. */
+@Composable
+private fun CloneConnectionDiagnostics(mirror: MirrorItemData): List<DeviceDetail> {
+    val unknown = stringResource(R.string.unknown)
+    val route = stringResource(CloneTransportPresentation.routeTextRes(mirror.cloneTransport))
+    val signaling = stringResource(CloneTransportPresentation.discoveryTextRes(mirror.cloneSignalingSource))
+    val stun = if (mirror.useTurnForStun) {
+        mirror.turnEndpoint?.let { "$it · TURN" } ?: unknown
+    } else {
+        mirror.stunEndpoint ?: unknown
+    }
+    val turn = mirror.turnEndpoint ?: stringResource(R.string.mirror_app_turn_server)
+    val certificateVerification = when (mirror.verifyRendezvousCertificate) {
+        true -> stringResource(R.string.enabled_status)
+        false -> stringResource(R.string.disabled_status)
+        null -> unknown
+    }
+    return listOf(
+        CloneDiagnosticRow(stringResource(R.string.mirror_route), route),
+        CloneDiagnosticRow(stringResource(R.string.clone_signaling), signaling),
+        CloneDiagnosticRow(stringResource(R.string.rendezvous_server), mirror.rendezvousEndpoint ?: unknown),
+        CloneDiagnosticRow(stringResource(R.string.mirror_stun_server), stun),
+        CloneDiagnosticRow(stringResource(R.string.turnserver), turn),
+        CloneDiagnosticRow(stringResource(R.string.mirror_certificate_verification), certificateVerification),
+        CloneDiagnosticRow(
+            stringResource(R.string.clone_lan_discovery_status),
+            stringResource(if (mirror.useLocalDiscovery) R.string.enabled_status else R.string.disabled_status),
+        ),
+    )
+}
+
+private fun CloneDiagnosticRow(label: String, value: String) = DeviceDetail(label, value)
 
 // ── Edit Sheet ───────────────────────────────────────────────────────────────
 
@@ -774,6 +1250,8 @@ fun MirrorEditSheet(pos: Int, sheetState: SheetState, onDismiss: () -> Unit) {
         // changebackuphost(pos, names, nr, detect, port, nums, stream, scans,
         //   recover, receive, activeonly, passiveonly, pass, starttime, label,
         //   testip, hasname, icelabel, side)
+        val receptionWasEnabled = tk.glucodata.CloneSensorRegistry.isReceptionEnabled()
+        tk.glucodata.CloneSensorRegistry.setReceptionEnabled(true)
         val result = Natives.changebackuphost(
             if (isNew) -1 else pos,
             finalNames,
@@ -796,15 +1274,15 @@ fun MirrorEditSheet(pos: Int, sheetState: SheetState, onDismiss: () -> Unit) {
             /* side */ iceSide
         )
         if (result < 0) {
+            tk.glucodata.CloneSensorRegistry.setReceptionEnabled(receptionWasEnabled)
             Toast.makeText(context, changeHostErrorMessage(context, result), Toast.LENGTH_SHORT).show()
             return false
         }
-        Natives.resetnetwork()
-        tk.glucodata.Applic.wakemirrors()
+        refreshMirrorNetworking(context)
         return true
     }
 
-    ModalBottomSheet(
+    StableModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         dragHandle = { CompactSheetDragHandle() },
@@ -856,7 +1334,7 @@ fun MirrorEditSheet(pos: Int, sheetState: SheetState, onDismiss: () -> Unit) {
                                 subtitle = stringResource(R.string.mirror_auto_detect_ip_desc),
                                 checked = autoDetect,
                                 onCheckedChange = { autoDetect = it },
-                                icon = Icons.Filled.Wifi,
+                                icon = Symbols.WifiFilled,
                                 iconTint = MaterialTheme.colorScheme.tertiary,
                                 position = CardPosition.SINGLE
                             )
@@ -887,19 +1365,22 @@ fun MirrorEditSheet(pos: Int, sheetState: SheetState, onDismiss: () -> Unit) {
                         )
                     }
                 }
-                OutlinedTextField(
-                    value = port, onValueChange = { port = it },
-                    label = { Text(stringResource(R.string.port)) },
-                    supportingText = { Text(stringResource(R.string.mirror_port_default)) },
-                    modifier = Modifier.fillMaxWidth(), singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
-                )
+                if (connectionType != ConnectionType.ICE) {
+                    OutlinedTextField(
+                        value = port, onValueChange = { port = it },
+                        label = { Text(stringResource(R.string.port)) },
+                        supportingText = { Text(stringResource(R.string.mirror_port_default)) },
+                        modifier = Modifier.fillMaxWidth(), singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                    )
+                }
             }
 
             // Connection label
             SectionLabel(stringResource(R.string.label), modifier = Modifier.padding(horizontal = 24.dp))
             OutlinedTextField(
-                value = connectionLabel, onValueChange = { connectionLabel = it },
+                value = mirrorConnectionDisplayLabel(connectionLabel).orEmpty(),
+                onValueChange = { connectionLabel = it },
                 label = { Text(stringResource(R.string.mirror_connection_label)) },
                 supportingText = { Text(stringResource(R.string.mirror_connection_label_desc)) },
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp), singleLine = true
@@ -934,13 +1415,13 @@ fun MirrorEditSheet(pos: Int, sheetState: SheetState, onDismiss: () -> Unit) {
                 SettingsSwitchItem(
                     title = stringResource(R.string.mirror_receive_data), subtitle = stringResource(R.string.mirror_receive_data_desc),
                     checked = isReceiving, onCheckedChange = { isReceiving = it },
-                    icon = Icons.Filled.Download, iconTint = MaterialTheme.colorScheme.tertiary,
+                    icon = Symbols.DownloadFilled, iconTint = MaterialTheme.colorScheme.tertiary,
                     position = CardPosition.TOP
                 )
                 SettingsSwitchItem(
                     title = stringResource(R.string.mirror_send_data), subtitle = stringResource(R.string.mirror_send_data_desc),
                     checked = isSending, onCheckedChange = { isSending = it },
-                    icon = Icons.Filled.Upload, iconTint = MaterialTheme.colorScheme.tertiary,
+                    icon = Symbols.UploadFilled, iconTint = MaterialTheme.colorScheme.tertiary,
                     position = CardPosition.BOTTOM
                 )
             }
@@ -954,8 +1435,10 @@ fun MirrorEditSheet(pos: Int, sheetState: SheetState, onDismiss: () -> Unit) {
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp), singleLine = true,
                 visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
-                    IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                        Icon(if (passwordVisible) Icons.Filled.Visibility else Icons.Filled.VisibilityOff, contentDescription = null)
+                    IconButtonTooltip(if (passwordVisible) stringResource(R.string.hide_password) else stringResource(R.string.show_password)) {
+                        IconButton(onClick = { passwordVisible = !passwordVisible }, shapes = IconButtonDefaults.shapes()) {
+                            Icon(if (passwordVisible) Symbols.VisibilityFilled else Symbols.VisibilityOffFilled, contentDescription = if (passwordVisible) stringResource(R.string.hide_password) else stringResource(R.string.show_password))
+                        }
                     }
                 }
             )
@@ -966,10 +1449,11 @@ fun MirrorEditSheet(pos: Int, sheetState: SheetState, onDismiss: () -> Unit) {
                     hostname.isNotBlank()
             if (canTest) {
                 Spacer(Modifier.height(16.dp))
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
                     OutlinedButton(
                         onClick = {
@@ -981,7 +1465,9 @@ fun MirrorEditSheet(pos: Int, sheetState: SheetState, onDismiss: () -> Unit) {
                             }
                         },
                         enabled = testState != ConnTestState.TESTING,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding
                     ) {
                         if (testState == ConnTestState.TESTING) {
                             CircularProgressIndicator(
@@ -995,15 +1481,21 @@ fun MirrorEditSheet(pos: Int, sheetState: SheetState, onDismiss: () -> Unit) {
                             stringResource(R.string.connecting) else stringResource(R.string.test))
                     }
                     when (testState) {
-                        ConnTestState.SUCCESS -> {
-                            Icon(Icons.Filled.CheckCircle, contentDescription = null,
-                                tint = Color(0xFF4CAF50), modifier = Modifier.size(24.dp))
+                        ConnTestState.SUCCESS -> Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(Symbols.CheckCircleFilled, contentDescription = null,
+                                tint = StatusPalette.success(), modifier = Modifier.size(24.dp))
                             Text(stringResource(R.string.status_connected),
-                                color = Color(0xFF4CAF50),
+                                color = StatusPalette.success(),
                                 style = MaterialTheme.typography.bodyMedium)
                         }
-                        ConnTestState.FAILURE -> {
-                            Icon(Icons.Filled.Error, contentDescription = null,
+                        ConnTestState.FAILURE -> Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(Symbols.ErrorFilled, contentDescription = null,
                                 tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(24.dp))
                             Text(stringResource(R.string.status_connection_failed),
                                 color = MaterialTheme.colorScheme.error,
@@ -1026,10 +1518,12 @@ fun MirrorEditSheet(pos: Int, sheetState: SheetState, onDismiss: () -> Unit) {
                             onDismiss()
                         },
                         modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding
                     ) { Text(stringResource(R.string.delete)) }
                 }
-                Button(onClick = { if (save()) onDismiss() }, modifier = Modifier.weight(1f)) {
+                Button(onClick = { if (save()) onDismiss() }, modifier = Modifier.weight(1f), shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.ContentPadding) {
                     Text(stringResource(R.string.save))
                 }
             }
@@ -1041,14 +1535,83 @@ fun MirrorEditSheet(pos: Int, sheetState: SheetState, onDismiss: () -> Unit) {
 
 data class MirrorItemData(
     val index: Int, val label: String?, val names: Array<String>?,
-    val port: String?, val isDeactivated: Boolean, val status: String
+    val port: String?, val isDeactivated: Boolean, val status: String,
+    val isWearOs: Boolean,
+    val isIce: Boolean,
+    val cloneTransport: CloneTransport?,
+    val rendezvousEndpoint: String?,
+    val stunEndpoint: String?,
+    val turnEndpoint: String?,
+    val useTurnForStun: Boolean,
+    val verifyRendezvousCertificate: Boolean?,
+    val useLocalDiscovery: Boolean,
+    val cloneSignalingSource: Int,
+    val iceLabel: String?,
+    val canSendHistory: Boolean,
 )
 
 fun getMirrorsList(): List<MirrorItemData> {
     val mirrors = mutableListOf<MirrorItemData>()
+    val iceConfig = CloneIceNetworkConfigStore.load(tk.glucodata.Applic.app)
+    val turnEndpoint = if (Natives.TurnServerNR() > 0) {
+        formatNetworkEndpoint(Natives.getTurnHost(0), Natives.getTurnPort(0))
+    } else {
+        null
+    }
     for (i in 0 until Natives.backuphostNr()) {
-        val names = Natives.getbackupIPs(i) ?: emptyArray()
-        mirrors.add(MirrorItemData(i, Natives.getbackuplabel(i), names, Natives.getbackuphostport(i), Natives.getHostDeactivated(i), Natives.mirrorStatus(i) ?: ""))
+        val iceIdentity = Natives.getICElabel(i)
+        val isIce = !iceIdentity.isNullOrBlank()
+        val names = if (isIce) emptyArray() else Natives.getbackupIPs(i) ?: emptyArray()
+        val verification = if (isIce) Natives.getCloneRendezvousCertificateVerification(i) else -1
+        val sendsData = Natives.getbackuphostnums(i) ||
+            Natives.getbackuphoststream(i) || Natives.getbackuphostscans(i)
+        val receivesData = (Natives.getbackuphostreceive(i) and 2) != 0
+        val canSendHistory = CloneHistoryRecoveryConnection(
+            index = i,
+            isIce = isIce,
+            isWearOs = Natives.isWearOS(i),
+            sendsData = sendsData,
+            receivesData = receivesData,
+            isDeactivated = Natives.getHostDeactivated(i),
+            isPending = Natives.isBackupHostPending(i),
+            hasPassword = !Natives.getbackuppassword(i).isNullOrBlank(),
+        ).canSendHistory()
+        mirrors.add(
+            MirrorItemData(
+                i,
+                Natives.getbackuplabel(i),
+                names,
+                mirrorDisplayPort(isIce, Natives.getbackuphostport(i)),
+                Natives.getHostDeactivated(i),
+                Natives.mirrorStatus(i) ?: "",
+                Natives.isWearOS(i),
+                isIce,
+                iceIdentity?.let { CloneTransport.fromCode(Natives.getCloneConnectionTransport(it)) },
+                if (isIce) {
+                    formatNetworkEndpoint(
+                        Natives.getCloneRendezvousHost(i),
+                        Natives.getCloneRendezvousPort(i),
+                    )
+                } else {
+                    null
+                },
+                if (isIce && !iceConfig.useTurnForStun) {
+                    formatNetworkEndpoint(
+                        CloneIceNetworkConfig.DEFAULT_STUN_HOST,
+                        CloneIceNetworkConfig.DEFAULT_STUN_PORT,
+                    )
+                } else {
+                    null
+                },
+                if (isIce) turnEndpoint else null,
+                isIce && iceConfig.useTurnForStun,
+                verification.takeIf { it >= 0 }?.let { it != 0 },
+                isIce && iceConfig.useLocalDiscovery,
+                if (isIce) Natives.getCloneSignalingSource(i) else 0,
+                iceIdentity,
+                canSendHistory,
+            )
+        )
     }
     return mirrors
 }

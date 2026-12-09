@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,10 +43,15 @@ import java.util.Date
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tk.glucodata.R
 import tk.glucodata.WearJournalSync
+import tk.glucodata.data.journal.WearJournalIobDisplay
+
+/** Active insulin and carbs decay with time; once a minute is enough for a one-decimal figure. */
+private const val ACTIVITY_REFRESH_MS = 60_000L
 
 /**
  * The journal as the watch sees it: entries the phone served, and adding insulin
@@ -57,18 +63,28 @@ fun JournalScreen(
     onAddInsulin: () -> Unit,
     onAddCarbs: () -> Unit,
 ) {
-    var journal by remember { mutableStateOf(WearJournalSync.cached()) }
+    // Collected, not polled: the old loop checked the cache ten times at 600 ms
+    // and gave up, so a serve arriving a moment later never showed at all.
+    val journal by WearJournalSync.journal.collectAsState()
     val context = LocalContext.current
     val timeFormat = remember(context) { DateFormat.getTimeFormat(context) }
 
+    LaunchedEffect(Unit) { WearJournalSync.requestSync() }
+
+    // Recomputed when the journal changes and once a minute. The maths is a handful of entries,
+    // so it runs inline rather than off the main thread.
+    // The tick only invalidates; the clock is read when computing, so a journal that changes
+    // between ticks is evaluated at the current time (a dose arriving after the tick would
+    // otherwise look future-dated and count as zero).
+    var tick by remember { mutableStateOf(0L) }
     LaunchedEffect(Unit) {
-        WearJournalSync.requestSync()
-        // The serve arrives asynchronously; pick it up once it lands.
-        repeat(10) {
-            kotlinx.coroutines.delay(600L)
-            val latest = WearJournalSync.cached()
-            if (latest !== journal) journal = latest
+        while (true) {
+            delay(ACTIVITY_REFRESH_MS)
+            tick++
         }
+    }
+    val activity = remember(journal, tick) {
+        WearJournalIobDisplay.of(journal, System.currentTimeMillis())
     }
 
     ScreenScaffold(timeText = { TimeText() }) {
@@ -111,6 +127,9 @@ fun JournalScreen(
                     )
                 }
             }
+            if (!activity.isEmpty) {
+                item { JournalActivityBlock(activity) }
+            }
             if (journal.entries.isEmpty()) {
                 item {
                     Text(
@@ -124,12 +143,45 @@ fun JournalScreen(
                 JournalEntryRow(
                     entry = entry,
                     time = timeFormat.format(Date(entry.timestampMs)),
-                    onDelete = {
-                        WearJournalSync.sendDelete(entry.id, entry.timestampMs)
-                        journal = journal.copy(entries = journal.entries.filterNot { it.id == entry.id })
-                    },
+                    onDelete = { WearJournalSync.sendDelete(entry.id, entry.timestampMs) },
                 )
             }
+        }
+    }
+}
+
+/**
+ * Journal-derived IOB / eIOB / COB, in the screen's ordinary text colours: no risk tint (#500).
+ * Pending watch-only entries are not counted; their rows say "Waiting for the phone".
+ */
+@Composable
+private fun JournalActivityBlock(activity: WearJournalIobDisplay) {
+    val insulinLine = listOfNotNull(
+        activity.iob?.let {
+            stringResource(R.string.wear_journal_iob, stringResource(R.string.unit_insulin_value, it))
+        },
+        activity.eiob?.let {
+            stringResource(R.string.journal_metric_eiob, it)
+        },
+    ).joinToString(" · ")
+    val cobLine = activity.cob?.let {
+        stringResource(R.string.wear_journal_cob, stringResource(R.string.unit_carbs_value, it))
+    }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.padding(bottom = 8.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.wear_journal_derived_title),
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        if (insulinLine.isNotEmpty()) {
+            Text(text = insulinLine, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
+        }
+        if (cobLine != null) {
+            Text(text = cobLine, style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
         }
     }
 }
@@ -162,6 +214,16 @@ private fun JournalEntryRow(
                 style = MaterialTheme.typography.labelLarge,
                 maxLines = 1,
             )
+            if (entry.pending) {
+                // Only the watch has this entry so far. Saying so is the difference between "saved"
+                // and "saved and delivered", which is the bug #502 was (#502).
+                Text(
+                    text = stringResource(R.string.wear_journal_pending),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
         }
         if (confirming) {
             Button(
@@ -183,6 +245,12 @@ fun JournalEntryScreen(
     onDone: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    // A dose with no preset carries no insulin curve, so the forecast cannot
+    // model it — it would predict as though the dose never happened. Default to
+    // the first preset the phone sent and let the user step through them.
+    val presets = remember { WearJournalSync.cached().presets }
+    var presetIndex by remember { mutableStateOf(0) }
+    val preset = presets.getOrNull(presetIndex)
     val focusRequester = remember { FocusRequester() }
     val step = if (isInsulin) 0.5f else 5f
     val min = if (isInsulin) 0.5f else 5f
@@ -243,6 +311,20 @@ fun JournalEntryScreen(
                     modifier = Modifier.size(40.dp),
                 )
             }
+            if (isInsulin && presets.size > 1) {
+                Button(
+                    onClick = { presetIndex = (presetIndex + 1) % presets.size },
+                    label = { Text(preset?.name ?: "") },
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
+            } else if (isInsulin && preset != null) {
+                Text(
+                    text = preset.name,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
+            }
             Button(
                 enabled = !sending,
                 onClick = {
@@ -250,10 +332,15 @@ fun JournalEntryScreen(
                     resultOk = null
                     scope.launch {
                         val ok = withContext(Dispatchers.IO) {
+                            // `ok` now means the entry is saved in the watch's outbox, not that
+                            // a transport took it, and the outbox publishes it as pending -- so
+                            // there is nothing to add here (#502).
                             WearJournalSync.sendAdd(
                                 timestampMs = timestampMs.takeIf { it > 0L } ?: System.currentTimeMillis(),
                                 type = if (isInsulin) WearJournalSync.TYPE_INSULIN else WearJournalSync.TYPE_CARBS,
                                 amount = value,
+                                presetId = if (isInsulin) preset?.id ?: 0L else 0L,
+                                title = format(value) + if (isInsulin) " U" else " g",
                             )
                         }
                         resultOk = ok

@@ -153,8 +153,9 @@ static char *librehistel(const LibreHistEl *el, const int64_t histor,
     "timestamp": "2023-09-08T21:57:38.000+02:00"
  } */
 
-static char *libreScanel(const ScanData &scanel, const int16_t nr, char *ptr) {
-  const auto mgdL = scanel.getmgdL();
+static char *libreScanel(const SensorGlucoseData *sens, const ScanData &scanel,
+                         const int16_t nr, char *ptr) {
+  const auto mgdL = libreviewExportedMgdl(sens, scanel.gettime(), scanel.getmgdL(), 0, scanel.hasResolvedGlucose());
   valuestart(ptr, mgdL);
   int mil = 0;
   ptr += TdatestringGMT(scanel.gettime(), mil, ptr);
@@ -220,6 +221,18 @@ static LibreHist librehistory(SensorGlucoseData *sensdata, uint32_t starttime,
       LOGAR("no hist: no data");
       return {.notsend = streamlen};
     }
+  }
+  // Past the official end the readings stay unsent, and the cursor stays where it was so
+  // switching the option off sends them. The bucket straddling the end is dropped with them,
+  // as for any period that is not whole yet.
+  const uint32_t cutoff = libreviewCutoff(sensdata);
+  while (laststream->t > cutoff) {
+    do {
+      if (--laststream < firststream) {
+        LOGAR("no hist: all past the official end");
+        return {.notsend = static_cast<uint32_t>(notsend)};
+      }
+    } while (!laststream->valid());
   }
   int laststreamid = laststream->id;
   constexpr int periodmin = 15;
@@ -301,14 +314,23 @@ static LibreHist librehistory(SensorGlucoseData *sensdata, uint32_t starttime,
   for (const ScanData *iter = found; iter <= laststream;) {
     uint64_t timesum = 0LL;
     double glusum = 0.0;
+    double rawsum = 0.0;
+    int rawnum = 0;
     int num = 0;
+    bool hasFinal = false;
+    const ScanData *bucketStart = iter;
     const int nextid = id + periodright;
     if (nextid > laststreamid)
       break;
     for (; iter->id <= nextid;) {
       //        LOGGER("id %d\n",iter->id);
       timesum += iter->t;
-      glusum += iter->g;
+      glusum += iter->getmgdL();
+      hasFinal |= iter->hasResolvedGlucose();
+      if (const int raw = sensdata->getRawForPoll(iter); raw > 0) {
+        rawsum += raw;
+        ++rawnum;
+      }
       useddata = iter;
       ++num;
       do {
@@ -318,8 +340,26 @@ static LibreHist librehistory(SensorGlucoseData *sensdata, uint32_t starttime,
     }
   ENDINLOOP:
     if (num) {
-      list[datuit].ti = timesum / num;
-      list[datuit].mgdL = (int16_t)round(glusum / num);
+      //Average first, then calibrate, exactly as the Nightscout uploader does, so both
+      //destinations carry the same series rather than two roundings of it.
+      const uint32_t avgtime = timesum / num;
+      const int avgmgdl = (int)round(glusum / num);
+      const int avgraw = rawnum ? (int)lround(rawsum / rawnum) : 0;
+      list[datuit].ti = avgtime;
+      if (hasFinal) {
+        // Resolve mixed legacy/final inputs individually. Entirely stock buckets
+        // retain the existing average-then-calibrate behavior.
+        double resolvedSum = 0.0;
+        for (const auto *sample = bucketStart; sample <= useddata; ++sample) {
+          if (sample->valid())
+            resolvedSum += libreviewExportedMgdl(sensdata, sample->gettime(), sample->getmgdL(),
+                sensdata->getRawForPoll(sample), sample->hasResolvedGlucose());
+        }
+        list[datuit].mgdL = (int16_t)lround(resolvedSum / num);
+      } else {
+        list[datuit].mgdL =
+            (int16_t)libreviewExportedMgdl(sensdata, avgtime, avgmgdl, avgraw);
+      }
       list[datuit++].id = id;
       //    LOGGER("in id=%d\n",id);
     }
@@ -444,9 +484,10 @@ bool putwhenneeded(bool libre3, SensorGlucoseData *sensdata) {
   }
 }
 extern int betweenviews;
-static char *onecurrent(const ScanData &scanel, const int nr, char *ptr,
-                        bool isviewed) {
-  const auto mgdL = scanel.getmgdL();
+static char *onecurrent(const SensorGlucoseData *sens, const ScanData &scanel,
+                        const int nr, char *ptr, bool isviewed) {
+  const auto mgdL = libreviewExportedMgdl(sens, scanel.gettime(), scanel.getmgdL(),
+                                          sens ? sens->getRawForPoll(&scanel) : 0, scanel.hasResolvedGlucose());
   valuestart(ptr, mgdL);
   int mil = getmmsec();
   auto wastime = scanel.gettime();
@@ -469,10 +510,13 @@ static void addoldcurrents(char *&uitptr, const SensorGlucoseData *sens,
     return;
   const auto &viewed = sens->viewed;
   const ScanData *startstream = sens->beginpolls();
+  const uint32_t cutoff = libreviewCutoff(sens);
   for (int i : viewed) {
     if (i >= start && i < current) {
       const ScanData *el = startstream + i;
-      uitptr = onecurrent(*el, i, uitptr, true);
+      if (el->gettime() > cutoff)
+        continue;
+      uitptr = onecurrent(sens, *el, i, uitptr, true);
       *uitptr++ = ',';
     }
   }
@@ -496,11 +540,14 @@ static int addcurrents(char *&uitptr, time_t nu,
     return ends;
   }
   const time_t old = nu - 5 * 60;
+  const uint32_t cutoff = libreviewCutoff(sens);
   const ScanData *startstream = sens->beginpolls();
   for (int i = ends; i >= start; i--) {
     const ScanData *el = startstream + i;
     if (el->current(i)) {
       auto wastime = el->gettime();
+      if (wastime > cutoff)
+        continue;
       if (wastime < old)
         return 0;
       //        const auto &viewed=sens->viewed;
@@ -535,7 +582,7 @@ betweenviews
               }
            }*/
       }
-      uitptr = onecurrent(*el, i, uitptr, isViewed);
+      uitptr = onecurrent(sens, *el, i, uitptr, isViewed);
       *uitptr++ = ',';
       addoldcurrents(uitptr, sens, start, id);
       return ends;
@@ -585,6 +632,11 @@ bool sendlibreviewdata(const int newcurrent, const uint32_t nu) {
     for (; i >= 0; i--) {
       int index = sensints[i];
       SensorGlucoseData *sensdata = sensors->getSensorData(index);
+      if (!sensdata) {
+        LOGGER("sendlibreviewdata: no data for sensor slot %d\n", index);
+        lists[i] = {};
+        continue;
+      }
       auto *info = sensdata->getinfo();
       if (!info->libreviewsendall) {
         if (sensdata->isLibre2()) {
@@ -628,7 +680,19 @@ bool sendlibreviewdata(const int newcurrent, const uint32_t nu) {
                  "lastscan=%d scancount=%d\n",
                  info->startedwithStreamhistory, scanoff, startid, lastscan,
                  sensdata->scancount());
-          nrscans += (sensdata->scancount() - lastscan);
+          const uint32_t scancutoff = libreviewCutoff(sensdata);
+          if (scancutoff == UINT32_MAX) {
+            nrscans += (sensdata->scancount() - lastscan);
+          } else {
+            // Scans held back past the official end are not pending, or this sensor
+            // would look unfinished on every upload until it leaves the period.
+            auto scans = sensdata->getScandata();
+            for (size_t scan = std::max(lastscan, 0); scan < scans.size(); ++scan) {
+              if (scans[scan].gettime() > scancutoff)
+                break;
+              ++nrscans;
+            }
+          }
 
           if (usedsensor > 5) {
             startsensor = i;
@@ -662,7 +726,11 @@ bool sendlibreviewdata(const int newcurrent, const uint32_t nu) {
 #else
   constexpr const int bytesnumbers = 0;
 #endif
-  if (!nrscans && !histtotal && !bytesnumbers && !hasnewcurrent) {
+  //Journal entries are pending from the moment they are rendered until the document is
+  //answered, so the guard releases them on every path out of here that is not a success.
+  const int journalbytes = libreviewJournalPrepare(false);
+  destruct _journal([] { libreviewJournalDiscard(); });
+  if (!nrscans && !histtotal && !bytesnumbers && !journalbytes && !hasnewcurrent) {
     LOGAR("libreview not needed");
     return true;
   }
@@ -672,6 +740,8 @@ bool sendlibreviewdata(const int newcurrent, const uint32_t nu) {
       if (lists[i].size || (i == newcurrent)) {
         const int index = sensints[i];
         SensorGlucoseData *sensdata = sensors->getSensorData(index);
+        if (!sensdata)
+          continue;
         if (!sensdata->getinfo()->libreviewsendall) {
           if (!putwhenneeded(false, sensdata))
             return false;
@@ -707,7 +777,7 @@ bool sendlibreviewdata(const int newcurrent, const uint32_t nu) {
       350 + timeuitlen + aftercurrents.size() + afterdevice2.size() +
       afterlocalstartime.size() + afterhists.size() + afterscans.size() +
       usertokenlen + aftertoken.size() + nrscans * scanelsize +
-      afterfood.size() + afterinsulin.size();
+      afterfood.size() + afterinsulin.size() + journalbytes;
 
 #ifndef NOLOG
 
@@ -725,12 +795,15 @@ bool sendlibreviewdata(const int newcurrent, const uint32_t nu) {
   }
   std::unique_ptr<char[]> bufdeleter(uitbuf);
 
-  static const bool mmolL = settings->data()->isLibreMmolL();
-  static const int country = settings->data()->getLibreCountry();
-  static constexpr const char unitlabel[][7] = {"mg/dL", "mmol/L"};
+  // The UOM tells LibreView which unit to display. It must follow the app's
+  // display unit (as the Libre3 uploader already does via getunitlabel()),
+  // not a cached value: function-local statics here froze the first upload's
+  // unit/country for the rest of the process, so changing the unit or the
+  // Russia toggle had no effect until restart.
+  const int country = settings->data()->getLibreCountry();
   char *uitptr = uitbuf;
   addstrview(uitptr, datastart);
-  addstrview(uitptr, unitlabel[mmolL]);
+  addstrview(uitptr, settings->getunitlabel());
   addstrview(uitptr, afterunit);
   SensorGlucoseData *currentsensor = sensors->getSensorData(newcurrent);
   if (!currentsensor || !currentsensor->pollcount()) {
@@ -779,9 +852,18 @@ bool sendlibreviewdata(const int newcurrent, const uint32_t nu) {
   uitptr += devicelen;
 
   addstrview(uitptr, afterdevice2);
-  uitptr += numbers.writeallfood(uitptr);
+  {
+    //Journal entries first, then the legacy store's. Each journal entry ends in a comma,
+    //writeallfood drops its own last one, so only a journal-only array needs trimming.
+    char *foodstart = uitptr;
+    uitptr += libreviewJournalWrite(uitptr, libreviewJournalFood);
+    uitptr += numbers.writeallfood(uitptr);
+    if (uitptr > foodstart && uitptr[-1] == ',')
+      --uitptr;
+  }
   addstrview(uitptr, afterfood);
   const char *startptr = uitptr;
+  uitptr += libreviewJournalWrite(uitptr, libreviewJournalNotes);
   uitptr += numbers.writeallnotes(uitptr);
   uitptr +=
       makesensorstarts(lists + startsensor, senslen - startsensor, uitptr);
@@ -789,7 +871,13 @@ bool sendlibreviewdata(const int newcurrent, const uint32_t nu) {
     --uitptr;
   addstrview(uitptr, afterlocalstartime);
   LOGAR("before numbers.writeallinsulin(uitptr)");
-  uitptr += numbers.writeallinsulin(uitptr);
+  {
+    char *insulinstart = uitptr;
+    uitptr += libreviewJournalWrite(uitptr, libreviewJournalInsulin);
+    uitptr += numbers.writeallinsulin(uitptr);
+    if (uitptr > insulinstart && uitptr[-1] == ',')
+      --uitptr;
+  }
   LOGAR("after numbers.writeallinsulin(uitptr)");
   addstrview(uitptr, afterinsulin);
 
@@ -809,6 +897,10 @@ bool sendlibreviewdata(const int newcurrent, const uint32_t nu) {
     for (int i = last; i >= startsensor; i--) {
       int index = sensints[i];
       SensorGlucoseData *sensdata = sensors->getSensorData(index);
+      if (!sensdata) {
+        scanids[i] = 0;
+        continue;
+      }
 
       if (!sensdata->getinfo()->libreviewsendall) {
         auto scans = sensdata->getScandata();
@@ -821,11 +913,17 @@ bool sendlibreviewdata(const int newcurrent, const uint32_t nu) {
         }
         LOGGER("scanoff=%d startid=%d end=%d\n", scanoff, startid,
                scans.size());
+        // Scans past the official end stay unsent and the cursor stays on the first of
+        // them, like the history, so switching the option off sends them.
+        const uint32_t cutoff = libreviewCutoff(sensdata);
         for (const ScanData *iter = &scans[scanoff + startid]; iter < endscans;
              ++iter) {
+          const bool valid = iter->valid();
+          if (valid && iter->gettime() > cutoff)
+            break;
           ++id;
-          if (iter->valid() && iter->gettime() > starttimeiter) {
-            uitptr = libreScanel(*iter, id, uitptr);
+          if (valid && iter->gettime() > starttimeiter) {
+            uitptr = libreScanel(sensdata, *iter, id, uitptr);
             *uitptr++ = ',';
             ++scansiter;
           }
@@ -851,7 +949,7 @@ bool sendlibreviewdata(const int newcurrent, const uint32_t nu) {
   //    write(STDOUT_FILENO,uitbuf,uitlen);
   LOGGER("uitlen=%d\n", uitlen);
   logwriter(uitbuf, uitlen);
-  if (!currentToSend && scansiter == 0 && !histtotal && !bytesnumbers) {
+  if (!currentToSend && scansiter == 0 && !histtotal && !bytesnumbers && !journalbytes) {
     LOGAR("Nothing to write to libreview");
     return true;
   }
@@ -864,6 +962,7 @@ bool sendlibreviewdata(const int newcurrent, const uint32_t nu) {
   if (datasend) {
     LOGAR("libresendmeasurements success");
     numbers.onSuccess();
+    libreviewJournalCommit();
     if (currentsend > 0) {
       currentsensor->getinfo()->libreCurrentIter = currentsend + 1;
       currentsensor->getinfo()->sendsensorstart = true;
@@ -876,6 +975,8 @@ bool sendlibreviewdata(const int newcurrent, const uint32_t nu) {
         for (int i = last; i >= startsensor; i--) {
           const int index = sensints[i];
           SensorGlucoseData *sensdata = sensors->getSensorData(index);
+          if (!sensdata)
+            continue;
           if (!sensdata->getinfo()->libreviewsendall) {
             if (sensdata->isLibre2()) {
               sensdata->viewed.clear();
@@ -944,6 +1045,7 @@ void initlibreviewjni(JNIEnv *env) {
   } else {
     LOGGER("FindClass(%s) failed\n", librclassstr);
   }
+  libreviewJournalInit(env);
 }
 static bool initlibreconfig(bool libre3, bool restart) {
   static jmethodID libreconfig =
@@ -996,7 +1098,7 @@ static int askhasnewcurrent2(time_t nu) {
       continue;
     if (!sens->isLibre2())
       continue;
-    if (sens->getmaxtime() < nu)
+    if (sens->getmaxtime() < nu || libreviewPastCutoff(sens, nu))
       continue;
     int start = sens->getinfo()->libreCurrentIter;
     const int pollstart = sens->getinfo()->pollstart;

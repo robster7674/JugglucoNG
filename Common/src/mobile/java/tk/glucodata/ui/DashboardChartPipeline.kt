@@ -7,6 +7,7 @@ import tk.glucodata.data.prediction.GlucosePredictionSeries
 import tk.glucodata.data.prediction.GlucosePredictionSeriesKind
 import tk.glucodata.data.prediction.PredictiveSimulationSettings
 import tk.glucodata.data.prediction.buildGlucosePrediction
+import tk.glucodata.data.prediction.analysis.AdaptivePredictionStore
 
 internal enum class PredictionHistorySource {
     AUTO,
@@ -64,27 +65,34 @@ internal fun buildDisplayHistoryForPrediction(
 
     val useRaw = source == PredictionHistorySource.RAW || source == PredictionHistorySource.CALIBRATED_RAW
     val useCalibration = source == PredictionHistorySource.CALIBRATED_AUTO || source == PredictionHistorySource.CALIBRATED_RAW
-    val overwriteSensorValues = tk.glucodata.data.calibration.CalibrationManager.shouldOverwriteSensorValues()
     val calibrationActiveBySensor = HashMap<String?, Boolean>()
 
     return points.map { point ->
         val baseValue = if (useRaw) point.rawValue else point.value
         val sensorId = point.sensorSerial?.takeIf { it.isNotBlank() }
+        // The prediction extrapolates the line the user is looking at, so it has
+        // to read the same values that line draws — a recorded one included,
+        // in whichever lane it was recorded, as the main line does.
+        val sealed = if (useCalibration) {
+            point.sealedDisplayValue?.takeIf { it.isFinite() && it > 0.1f }
+        } else {
+            null
+        }
         val activeCalibration = useCalibration &&
-            !overwriteSensorValues &&
             calibrationActiveBySensor.getOrPut(sensorId) {
                 tk.glucodata.data.calibration.CalibrationManager.hasActiveCalibration(useRaw, sensorId)
             }
-        val displayValue = if (activeCalibration && baseValue.isFinite() && baseValue > 0.1f) {
-            tk.glucodata.data.calibration.CalibrationManager.getCalibratedValue(
-                baseValue,
-                point.timestamp,
-                useRaw,
-                sensorIdOverride = sensorId
-            )
-        } else {
-            baseValue
-        }
+        val displayValue = sealed
+            ?: if (activeCalibration && baseValue.isFinite() && baseValue > 0.1f) {
+                tk.glucodata.data.calibration.CalibrationManager.getCalibratedValue(
+                    baseValue,
+                    point.timestamp,
+                    useRaw,
+                    sensorIdOverride = sensorId
+                )
+            } else {
+                baseValue
+            }
         point.copy(value = displayValue, rawValue = baseValue)
     }
 }
@@ -133,8 +141,9 @@ internal fun buildPredictionSeriesForChart(
         kind: GlucosePredictionSeriesKind,
         source: PredictionHistorySource
     ): GlucosePredictionSeries? {
-        val seriesPoints = buildGlucosePrediction(
-            history = buildDisplayHistoryForPrediction(predictionHistory, source),
+        val history = buildDisplayHistoryForPrediction(predictionHistory, source)
+        fun standard(settings: PredictiveSimulationSettings) = buildGlucosePrediction(
+            history = history,
             journalEntries = journalEntries,
             insulinPresetsById = insulinPresetsById,
             unit = unit,
@@ -142,15 +151,49 @@ internal fun buildPredictionSeriesForChart(
             targetHigh = targetHigh,
             settings = settings
         )
-        return seriesPoints.takeIf { it.size >= 2 }?.let { GlucosePredictionSeries(kind, it) }
+        if (!settings.adaptive) {
+            return standard(settings).takeIf { it.size >= 2 }?.let { GlucosePredictionSeries(kind, it) }
+        }
+        val rawLane = source == PredictionHistorySource.RAW || source == PredictionHistorySource.CALIBRATED_RAW
+        val adaptive = tk.glucodata.Applic.app?.let { context ->
+            runCatching {
+                AdaptivePredictionStore.forecastPoints(
+                    context = context,
+                    history = history,
+                    isMmol = tk.glucodata.ui.util.GlucoseFormatter.isMmol(unit),
+                    rawLane = rawLane,
+                    horizonMinutes = settings.horizonMinutes,
+                )
+            }.getOrNull()
+        }
+        // Until the adaptive forecast can answer, the standard forecast without momentum:
+        // on the benchmark it never did worse than "no change", which the momentum term did.
+        val points = adaptive ?: standard(settings.copy(trendMomentumEnabled = false))
+        return points.takeIf { it.size >= 2 }?.let { GlucosePredictionSeries(kind, it, adaptiveFallback = adaptive == null) }
     }
 
+    // Without a calibration the primary lane's own forecast is the primary
+    // forecast, so it has to start where the main line ends — on a recorded
+    // value when there is one, even one recorded in the other lane. The
+    // calibrated source is record-aware and, with no calibration active, is
+    // the lane's own value everywhere else. Secondary lanes stay plain.
+    val primaryLaneIsRecordAware = !hasCalibration
     return buildList {
         if (drawRaw) {
-            buildSeries(GlucosePredictionSeriesKind.RAW, PredictionHistorySource.RAW)?.let(::add)
+            val source = if (isRawMode && primaryLaneIsRecordAware) {
+                PredictionHistorySource.CALIBRATED_RAW
+            } else {
+                PredictionHistorySource.RAW
+            }
+            buildSeries(GlucosePredictionSeriesKind.RAW, source)?.let(::add)
         }
         if (drawAuto) {
-            buildSeries(GlucosePredictionSeriesKind.AUTO, PredictionHistorySource.AUTO)?.let(::add)
+            val source = if (!isRawMode && primaryLaneIsRecordAware) {
+                PredictionHistorySource.CALIBRATED_AUTO
+            } else {
+                PredictionHistorySource.AUTO
+            }
+            buildSeries(GlucosePredictionSeriesKind.AUTO, source)?.let(::add)
         }
         if (hasCalibration) {
             buildSeries(
@@ -162,18 +205,33 @@ internal fun buildPredictionSeriesForChart(
 }
 
 /**
- * Single source of truth for the history that downstream non-chart consumers see
- * (hero trend arrow, recent readings, predictive simulation).
+ * Single source of truth for the history every non-chart consumer sees: the trend arrow,
+ * the recent readings and their Δ, the predictive simulation.
  *
- * When data smoothing is on and not restricted to the graph, the recent dashboard
- * consumer tail is smoothed segment-by-segment so the trend, prediction, and
- * reading list reflect the same recent line without reprocessing all stored history.
+ * Takes the window already resolved by [DataSmoothing.localSmoothingMinutes] rather than
+ * the raw switches. Working them out here is what let this series and the one behind the
+ * notification drift apart, and a caller that only has "how many minutes" cannot get the
+ * answer wrong. 0 means the reading is used as measured.
  */
 internal fun buildSmoothedConsumerHistory(
     points: List<GlucosePoint>,
-    smoothingMinutes: Int,
-    smoothOnlyGraph: Boolean,
+    evaluationSmoothingMinutes: Int,
     collapseChunks: Boolean
+): List<GlucosePoint> = buildSmoothedConsumerHistory(
+    points,
+    evaluationSmoothingMinutes,
+    evaluationCollapseMinutes = if (collapseChunks && evaluationSmoothingMinutes > 0) {
+        DataSmoothing.collapseIntervalMinutes(evaluationSmoothingMinutes)
+    } else {
+        0
+    }
+)
+
+/** As above, thinned to one reading per [evaluationCollapseMinutes] (0 = every reading), smoothed or not. */
+internal fun buildSmoothedConsumerHistory(
+    points: List<GlucosePoint>,
+    evaluationSmoothingMinutes: Int,
+    evaluationCollapseMinutes: Int
 ): List<GlucosePoint> {
     if (points.isEmpty()) {
         return points
@@ -183,7 +241,7 @@ internal fun buildSmoothedConsumerHistory(
     } else {
         points
     }
-    if (smoothOnlyGraph || smoothingMinutes <= 0) {
+    if (evaluationSmoothingMinutes <= 0 && evaluationCollapseMinutes <= 0) {
         return source
     }
 
@@ -192,8 +250,8 @@ internal fun buildSmoothedConsumerHistory(
         val sourceByTimestamp = segment.associateBy { it.timestamp }
         val smoothed = DataSmoothing.smoothNativePoints(
             segment.map { tk.glucodata.GlucosePoint(it.timestamp, it.value, it.rawValue) },
-            smoothingMinutes,
-            collapseChunks
+            evaluationSmoothingMinutes,
+            evaluationCollapseMinutes
         )
 
         smoothed.forEach { point ->
@@ -201,16 +259,44 @@ internal fun buildSmoothedConsumerHistory(
             processed.add(
                 GlucosePoint(
                     value = point.value,
-                    time = source?.time ?: java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(point.timestamp)),
+                    time = source?.time ?: tk.glucodata.MinuteTimeFormat.format(point.timestamp),
                     timestamp = point.timestamp,
                     rawValue = point.rawValue,
                     rate = source?.rate,
-                    sensorSerial = source?.sensorSerial
+                    sensorSerial = source?.sensorSerial,
+                    sealedDisplayValue = source?.sealedDisplayValue,
+                    sealedDisplayViewMode = source?.sealedDisplayViewMode,
+                    // Smoothing displaces the value, so the interval follows it
+                    // rather than being dropped or left behind around the
+                    // unsmoothed one. The width is the estimator's claim and
+                    // does not change: smoothing makes the line calmer, not the
+                    // sensor more certain.
+                    uncertainty = source?.uncertainty?.shifted(point.value - (source.value))
                 )
             )
         }
     }
     return processed
+}
+
+/**
+ * The peer sensors as the reading rows show them: through the same window as the main
+ * sensor's rows ([buildSmoothedConsumerHistory] over [evaluationSmoothingMinutes]), so a
+ * row never pairs a smoothed main value with an as-measured peer value — and the newest
+ * row agrees with the hero's peer chip, which resolves through the same window.
+ *
+ * Never thinned, even when the main rows are: rows look their peers up by the main
+ * reading's minute, and thinning only selects points, so the unthinned series carries the
+ * same value at every minute a thinned one would have kept.
+ */
+internal fun buildSmoothedPeerReadings(
+    display: MultiSensorDisplayData,
+    evaluationSmoothingMinutes: Int
+): MultiSensorDisplayData {
+    if (display.isEmpty || evaluationSmoothingMinutes <= 0) return display
+    return MultiSensorDisplay.mapSeriesPoints(display) { points ->
+        buildSmoothedConsumerHistory(points, evaluationSmoothingMinutes, evaluationCollapseMinutes = 0)
+    }
 }
 
 internal fun buildDisplayReadings(
@@ -252,6 +338,15 @@ internal fun buildTrendHistory(consumerHistory: List<GlucosePoint>): List<Glucos
     buildDisplayReadings(consumerHistory, limit = TREND_HISTORY_LIMIT)
 
 /**
+ * A row's measured change: the text it shows, and the same movement as a rate the arrow
+ * beside it can be drawn from.
+ *
+ * The rate is mg/dL per minute, which is what every arrow in the app rotates by, whatever
+ * unit the reading is displayed in.
+ */
+internal data class ReadingDelta(val text: String, val rateMgdlPerMinute: Float)
+
+/**
  * The "Δ" readout of the hero card, anchored at arbitrary points in time: for each
  * anchor timestamp, the delta the hero would have shown when that reading was the
  * newest one. The hero's own readout is the single-anchor case (the newest point),
@@ -267,13 +362,30 @@ internal fun buildTrendHistory(consumerHistory: List<GlucosePoint>): List<Glucos
  * An anchor with no old-enough partner (start of the data, or a gap wider than
  * the pairing rules allow) yields null, never a NaN text.
  */
+
 internal fun readingDeltaTexts(
     anchorTimestamps: List<Long>,
     history: List<GlucosePoint>,
     isMmol: Boolean,
-    deltaIntervalMinutes: Int
-): List<String?> {
+    deltaIntervalMinutes: Int,
+    useRaw: Boolean = false
+): List<String?> = readingDeltas(anchorTimestamps, history, isMmol, deltaIntervalMinutes, useRaw)
+    .map { it?.text }
+
+/**
+ * The walk itself. One pairing serves both the number and the arrow, so a row cannot show
+ * a rise beside a falling arrow: they are the same two readings, read once.
+ */
+internal fun readingDeltas(
+    anchorTimestamps: List<Long>,
+    history: List<GlucosePoint>,
+    isMmol: Boolean,
+    deltaIntervalMinutes: Int,
+    useRaw: Boolean = false
+): List<ReadingDelta?> {
     if (anchorTimestamps.isEmpty()) return emptyList()
+    fun valueOf(point: GlucosePoint): Float =
+        if (useRaw && point.rawValue > 0f) point.rawValue else point.value
     val newestFirst = history.asReversed()
     val minGap = tk.glucodata.GlucoseDelta.minGapMillis(deltaIntervalMinutes)
     var anchorIndex = 0
@@ -289,15 +401,114 @@ internal fun readingDeltaTexts(
         // only shrinks further for the older anchors that follow.
         while (previousIndex < newestFirst.size) {
             val candidate = newestFirst[previousIndex]
-            if (candidate.value > 0.1f && anchor.timestamp - candidate.timestamp >= minGap) break
+            if (valueOf(candidate) > 0.1f && anchor.timestamp - candidate.timestamp >= minGap) break
             previousIndex++
         }
         val previous = newestFirst.getOrNull(previousIndex) ?: return@map null
         val delta = tk.glucodata.GlucoseDelta.delta(
-            anchor.timestamp, anchor.value,
-            previous.timestamp, previous.value,
+            anchor.timestamp, valueOf(anchor),
+            previous.timestamp, valueOf(previous),
             deltaIntervalMinutes
         )
-        tk.glucodata.GlucoseDelta.format(delta, isMmol).takeIf { it.isNotEmpty() }
+        val text = tk.glucodata.GlucoseDelta.format(delta, isMmol).takeIf { it.isNotEmpty() }
+            ?: return@map null
+        ReadingDelta(text, perMinuteMgdl(delta, isMmol, deltaIntervalMinutes))
     }
+}
+
+/**
+ * The same "Δ" column for the history screen's reading rows, keyed by the reading
+ * itself: the history renders its rows per day section, so a positional list would
+ * have to be re-indexed at every section boundary; a map lets each row look its own
+ * text up.
+ *
+ * The history also reaches across sensors, and a difference between two sensors'
+ * readings is not a measured change. So the history is bucketed once per sensor —
+ * by [sameSensor], which is [tk.glucodata.SensorIdentity.matches] in the app, so a
+ * sensor stored under two names stays one — and every row walks back through its
+ * own sensor's bucket only. Rows the app cannot attribute ([isShared]: imported and
+ * unknown serials) belong to every bucket, which is what the dashboard's per-sensor
+ * history holds as well. Within one bucket the delta is exactly [readingDeltas]'s,
+ * gaps included: a row with no old-enough partner is absent.
+ *
+ * Build one index per [history] (oldest-first, unsmoothed) and ask it per visible
+ * window: [deltasFor] does a binary search per bucket, not a pass over the data.
+ */
+internal class RowDeltaIndex(
+    history: List<GlucosePoint>,
+    private val sameSensor: (String, String) -> Boolean,
+    private val isShared: (String) -> Boolean = { false }
+) {
+    private val logicalSerials = ArrayList<String>()
+    private val keyBySerial = HashMap<String, String>()
+    private val historyByKey: Map<String?, List<GlucosePoint>>
+
+    init {
+        val shared = ArrayList<GlucosePoint>()
+        val own = LinkedHashMap<String?, ArrayList<GlucosePoint>>()
+        history.forEach { point ->
+            val key = keyOf(point.sensorSerial)
+            if (key === SHARED) shared.add(point) else own.getOrPut(key) { ArrayList() }.add(point)
+        }
+        historyByKey = if (shared.isEmpty()) {
+            own
+        } else {
+            own.mapValues { (_, points) -> (points + shared).sortedBy { it.timestamp } } + (SHARED to shared)
+        }
+    }
+
+    /** Blank and missing serials are one bucket, as in [GlucosePointSegments]. */
+    private fun keyOf(serial: String?): String? {
+        val raw = serial?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return keyBySerial.getOrPut(raw) {
+            if (isShared(raw)) {
+                SHARED
+            } else {
+                logicalSerials.firstOrNull { sameSensor(it, raw) } ?: raw.also(logicalSerials::add)
+            }
+        }
+    }
+
+    /**
+     * [rows] newest-first, the order the history draws them. The rate rides along with
+     * the text so a history row can point its arrow at the number it prints, the same
+     * way the dashboard's rows do.
+     */
+    fun deltasFor(rows: List<GlucosePoint>, isMmol: Boolean, deltaIntervalMinutes: Int): Map<GlucosePoint, ReadingDelta> {
+        if (rows.isEmpty() || historyByKey.isEmpty()) return emptyMap()
+        val deltas = HashMap<GlucosePoint, ReadingDelta>()
+        rows.groupBy { keyOf(it.sensorSerial) }.forEach { (key, sensorRows) ->
+            val bucket = historyByKey[key] ?: return@forEach
+            // Nothing newer than the newest row takes part in its walk-back: cut the
+            // bucket there, so a window months back does not start at today.
+            val newest = sensorRows.first().timestamp
+            var cut = bucket.binarySearchBy(newest) { it.timestamp }.let { if (it >= 0) it + 1 else -it - 1 }
+            while (cut < bucket.size && bucket[cut].timestamp == newest) cut++
+            val sensorDeltas = readingDeltas(
+                sensorRows.map { it.timestamp },
+                bucket.subList(0, cut),
+                isMmol,
+                deltaIntervalMinutes
+            )
+            sensorRows.forEachIndexed { index, row ->
+                sensorDeltas.getOrNull(index)?.let { deltas[row] = it }
+            }
+        }
+        return deltas
+    }
+
+    private companion object {
+        /** The bucket of the rows no sensor owns; a string no serial can be. */
+        const val SHARED = "\u0000shared"
+    }
+}
+
+/**
+ * The delta is a change over the configured window, in the unit on screen; an arrow turns by
+ * mg/dL per minute. Same movement, said the way the arrow reads it.
+ */
+private fun perMinuteMgdl(delta: Float, isMmol: Boolean, deltaIntervalMinutes: Int): Float {
+    val minutes = tk.glucodata.GlucoseDelta.sanitizeIntervalMinutes(deltaIntervalMinutes)
+    val perMinute = delta / minutes
+    return if (isMmol) perMinute * tk.glucodata.ui.util.GlucoseFormatter.MGDL_PER_MMOL else perMinute
 }

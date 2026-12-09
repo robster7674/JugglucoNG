@@ -50,13 +50,9 @@ import static tk.glucodata.util.getbutton;
 import static tk.glucodata.util.getcheckbox;
 import static tk.glucodata.util.getlabel;
 import static tk.glucodata.util.getlocale;
-import static tk.glucodata.Notify.doTurnFocuson;
-import static tk.glucodata.Notify.doTurnFocusoff;
-import static tk.glucodata.Notify.audiofocusrequest;
 import android.app.Activity;
 import android.content.Context;
 import android.media.AudioAttributes;
-import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.os.Build;
 import android.speech.tts.TextToSpeech;
@@ -98,6 +94,8 @@ static  private float curspeed=1.0f;
 static private volatile long cursep=50*1000L;
 static private int voicepos=-1;
 static private String playstring=null;
+// The chime setting for playstring: it is spoken from onInit, after the Test press has returned.
+static private boolean playchime=false;
 static private Spinner spinner=null;
 //static final private int minandroid=24; //21
 static final private int minandroid=21; //21
@@ -205,7 +203,7 @@ static String getFriendlyVoiceName(Voice voice) {
             case "tpc": return "Voice F";
             case "tpd": return "Voice G";
             case "tpf": return "Voice H";
-            default:    return "Voice (" + id.toUpperCase() + ")";
+            default:    return "Voice (" + id.toUpperCase(java.util.Locale.ROOT) + ")";
         }
     }
     return systemName;
@@ -233,23 +231,38 @@ public static void previewVoice(int index) {
 
 private void speakPreview() {
     if (DontTalk) return;
+    final String wordsId="voice_preview#"+utteranceSeq.incrementAndGet();
+    boolean queued=false;
     try {
+      synchronized (queueLock) {
+        synchronized (focus) {
+            lastWordsId=wordsId;
+            focus.claim(wordsId,!notifyfocus);
+        }
         if (android.os.Build.VERSION.SDK_INT >= minandroid) {
             engine.setAudioAttributes(mediaAudio);
-            engine.speak("This is a voice preview.", TextToSpeech.QUEUE_FLUSH, null, "voice_preview");
-            engine.setAudioAttributes(notification_audio);
+            try {
+                queued=engine.speak("This is a voice preview.", TextToSpeech.QUEUE_FLUSH, null, wordsId)==TextToSpeech.SUCCESS;
+            } finally {
+                engine.setAudioAttributes(notification_audio);
+            }
         } else {
-            engine.speak("This is a voice preview.", TextToSpeech.QUEUE_FLUSH, null);
+            queued=engine.speak("This is a voice preview.", TextToSpeech.QUEUE_FLUSH, null, wordsId)==TextToSpeech.SUCCESS;
         }
+      }
     } catch (Throwable th) {
         Log.stack(LOG_ID, "speakPreview failed", th);
+    } finally {
+        if (!queued) focus.release(wordsId);
     }
 }
 
 public static void stopPreview() {
     var talk = SuperGattCallback.talker;
     if (talk != null && talk.engine != null) {
-        talk.engine.stop();
+        synchronized (talk.queueLock) {
+            talk.engine.stop();
+            }
         talk.setvoice();
     }
     var cb = previewDoneCallback;
@@ -334,6 +347,30 @@ public static void applyComposeSettings(Context context, boolean speakGlucose, b
         talk.setvalues();
         talk.setvoice();
         }
+    if(speakGlucose)
+        VoiceReadings.markUsed(context);
+    VoiceReadings.changed();
+    }
+
+/**
+ * Flips only "Speak glucose", keeping the voice, interval and every other speech option
+ * (alarm speech in particular) as they are. Quick controls (dashboard, notification) use this.
+ */
+public static void setSpeakGlucose(Context context,boolean on) {
+    if(DontTalk)
+        return;
+    getvalues();
+    SuperGattCallback.setDotalk(on,"quick-toggle");
+    Natives.saveVoice(curspeed,curpitch,(int)(cursep/1000L),voicepos,on);
+    if(on) {
+        // Speak on the next reading rather than a full interval after the tap.
+        nexttime=0L;
+        if(SuperGattCallback.talker==null)
+            SuperGattCallback.newtalker(context);
+        }
+    else if(!shouldtalk()) {
+        SuperGattCallback.endtalk();
+        }
     }
 
 public static void finishComposeSession() {
@@ -348,6 +385,7 @@ public static void selectProfile(Context context,int profile) {
         return;
     Natives.setProfile(profile);
     SuperGattCallback.initAlarmTalk();
+    VoiceReadings.changed();
     ensureComposeTalker(context);
     notifyVoiceListeners();
     }
@@ -361,19 +399,21 @@ public static void testCurrentValue(Context context) {
     if(DontTalk)
         return;
     var current = CurrentDisplaySource.resolveCurrent(Notify.glucosetimeout);
-    var say=current!=null?current.getSpeechPrimaryStr():context.getString(R.string.tts_missed_readings);
+    var say=current!=null?GlucoseSpeech.format(context,current):context.getString(R.string.tts_missed_readings);
     var talk=SuperGattCallback.talker;
     if(talk!=null && talk.engineReady) {
         talk.setvalues();
         talk.setvoice();
         // Use media stream so test is audible regardless of notification mute
+        final boolean chime=getChimeBeforeGlucose(context);
         if(android.os.Build.VERSION.SDK_INT >= minandroid)
-            talk.speak(say, mediaAudio);
+            talk.speak(say, mediaAudio, chime);
         else
-            talk.speak(say);
+            talk.speak(say, chime);
         return;
         }
     // Engine not ready yet — queue for after init
+    playchime=getChimeBeforeGlucose(context);
     playstring=say;
     if(talk==null)
         SuperGattCallback.newtalker(context);
@@ -410,6 +450,8 @@ if(!DontTalk) {
     engineReady = false;
     if (ttsWakeLock != null && ttsWakeLock.isHeld()) ttsWakeLock.release();
     if(engine!=null) {
+        // No progress callback follows shutdown(), so words still holding focus would keep it.
+        focus.release(lastWordsId);
         engine.shutdown();
         engine=null;
         }
@@ -436,6 +478,8 @@ if(!DontTalk) {
             }
          if(status ==TextToSpeech.SUCCESS) {
             engineReady = true;
+            gine.addEarcon(LeadIn.SILENCE_EARCON,context.getPackageName(),R.raw.voice_lead_in);
+            gine.addEarcon(LeadIn.CHIME_EARCON,context.getPackageName(),R.raw.voice_chime);
             setvalues();
             if (android.os.Build.VERSION.SDK_INT >= minandroid) {
                 Set<Voice> voices=gine.getVoices();
@@ -479,7 +523,7 @@ if(!DontTalk) {
                 notifyVoiceListeners();
             }
              if(playstring!=null) {
-                 speak(playstring);
+                 speak(playstring,playchime);
                  playstring=null;
                  }
            }
@@ -493,7 +537,7 @@ if(!DontTalk) {
              // wasted attempts costs a whole voice-separation interval: at the 999s
              // separation seen in the 09-02..09-08 traces that is 33 minutes of
              // avoidable silence after every failed init.
-             consecutiveSpeakFailures = REINIT_FAILURE_THRESHOLD;
+             health.markDead();
              Log.e(LOG_ID,"status = TextToSpeech.ERROR — marking talker for recreate");
              }
          {if(doLog) {Log.i(LOG_ID,"after onInit");};};
@@ -511,26 +555,49 @@ if(!DontTalk) {
 
     engine.setOnUtteranceProgressListener(new UtteranceProgressListener() {
 
- //  AudioFocusRequest audiofocusrequest = (android.os.Build.VERSION.SDK_INT <26)?null:new AudioFocusRequest.Builder( AudioManager.AUDIOFOCUS_GAIN_TRANSIENT).setAudioAttributes( notification_audio ).build();
         @Override
         public void onDone(String utteranceId) {
             if(doLog) {Log.i(LOG_ID,"onDone "+utteranceId);};
-            if(!notifyfocus)
-                doTurnFocusoff();
+            // The words that follow the lead-in still need the focus speak() took for them.
+            if(LeadIn.isLeadIn(utteranceId))
+                return;
+            // Speech owns a separate request, so ending it cannot release an active alarm.
+            focus.release(utteranceId);
             if (ttsWakeLock != null && ttsWakeLock.isHeld()) ttsWakeLock.release();
-            if ("voice_preview".equals(utteranceId)) {
+            if (utteranceId != null && utteranceId.startsWith("voice_preview#")) {
                 var cb = previewDoneCallback;
                 if (cb != null) Applic.RunOnUiThread(cb);
             }
         }
 
+        // stop(), or a later QUEUE_FLUSH, ends an utterance with this instead of onDone/onError -
+        // also when it is flushed while its lead-in plays, before its words ever start.
+        @Override
+        public void onStop(String utteranceId,boolean interrupted) {
+            if(doLog) {Log.i(LOG_ID,"onStop "+utteranceId+" interrupted="+interrupted);};
+            if(LeadIn.isLeadIn(utteranceId))
+                return;
+            focus.release(utteranceId);
+            // GlucoDroid: only release the wake lock when the utterance was queued but never
+            // started (interrupted=false). When interrupted=true a newer utterance from
+            // QUEUE_FLUSH is already in flight; the lock acquired for it must not be dropped
+            // here - its own onDone/onError releases it.
+            if (!interrupted && ttsWakeLock != null && ttsWakeLock.isHeld()) ttsWakeLock.release();
+            if (utteranceId != null && utteranceId.startsWith("voice_preview#")) {
+                var cb = previewDoneCallback;
+                if (cb != null) Applic.RunOnUiThread(cb);
+            }
+            }
+
         @Override
         public void onError(String utteranceId) {
             if(doLog) {Log.i(LOG_ID,"onError "+utteranceId);};
-            if(!notifyfocus)
-                doTurnFocusoff();
+            // A lead-in that failed to play is skipped; the words queued after it still play.
+            if(LeadIn.isLeadIn(utteranceId))
+                return;
+            focus.release(utteranceId);
             if (ttsWakeLock != null && ttsWakeLock.isHeld()) ttsWakeLock.release();
-            if ("voice_preview".equals(utteranceId)) {
+            if (utteranceId != null && utteranceId.startsWith("voice_preview#")) {
                 var cb = previewDoneCallback;
                 if (cb != null) Applic.RunOnUiThread(cb);
             }
@@ -538,25 +605,9 @@ if(!DontTalk) {
         @Override
         public void onStart(String utteranceId) {
             if(doLog) {Log.i(LOG_ID,"onStart "+utteranceId);};
-            if(!notifyfocus)
-                doTurnFocuson() ;
+            // Every queue path, including preview, claims its unique owner before playback.
+            // A delayed start must never move ownership back to a flushed utterance.
             }
-
-        @Override
-        public void onStop(String utteranceId, boolean interrupted) {
-            if(doLog) {Log.i(LOG_ID,"onStop "+utteranceId+" interrupted="+interrupted);};
-            if(!notifyfocus)
-                doTurnFocusoff();
-            // Only release the wake lock when the utterance was queued but never started
-            // (interrupted=false). When interrupted=true a new utterance from QUEUE_FLUSH
-            // is already in-flight; the wake lock acquired in speak() belongs to it and
-            // must not be dropped here — onDone/onError will release it.
-            if (!interrupted && ttsWakeLock != null && ttsWakeLock.isHeld()) ttsWakeLock.release();
-            if ("voice_preview".equals(utteranceId)) {
-                var cb = previewDoneCallback;
-                if (cb != null) Applic.RunOnUiThread(cb);
-            }
-        }
 
     });
     if(doLog) {Log.i(LOG_ID,"after new TextToSpeech");};
@@ -564,6 +615,30 @@ if(!DontTalk) {
         engine.setAudioAttributes(notification_audio);
         }
    }
+
+/**
+ * Hand an utterance to the engine.
+ *
+ * @return true only when the engine accepted it, i.e. when an
+ *         {@link UtteranceProgressListener} callback is guaranteed to follow. Callers that
+ *         ration announcements must not charge the separation interval for an utterance that
+ *         never reached the engine (see {@link #selspeak}), and callers holding transient audio
+ *         focus must release it themselves on false.
+ */
+public boolean speak(String message) {
+    return speak(message,false);
+    }
+
+/**
+ * As {@link #speak(String)}, optionally sounding the glucose chime first.
+ *
+ * <p>Audio focus is taken before anything is queued. It used to be requested from onStart, once
+ * the first word was already playing, so music or navigation was still at full level over it.
+ * The words then follow a short lead-in, see {@link LeadIn}.
+ */
+boolean speak(String message,boolean chime) {
+    return speak(message,notification_audio,chime);
+    }
 
 // Fraction of the stream's max volume that is the minimum allowed for TTS output.
 // Prevents silence when the user (or system) drives the stream to zero.
@@ -655,53 +730,114 @@ private static void ensureMinStreamVolume(int usage) {
     }
 }
 
-/**
- * Hand an utterance to the engine.
- *
- * @return true only when the engine accepted it. Callers that ration announcements must not
- *         charge the user's separation interval for an utterance that never reached the
- *         engine — see {@link #selspeak}.
- */
-public boolean speak(String message) {
-    return speak(message, Natives.getSoundType());
-    }
-
-/**
- * @param usage the {@code AudioAttributes.USAGE_*} this utterance is actually being spoken
- *              with — see {@link #ensureMinStreamVolume(int)} for why this must not be
- *              re-derived from {@link Natives#getSoundType()} when a caller has overridden it.
- */
-private boolean speak(String message, int usage) {
+private boolean queueSpeech(String message,boolean chime) {
     if(!DontTalk) {
+        // Unique, so a callback for an earlier utterance of the same value cannot release this
+        // one's focus.
+        final String wordsId=message+"#"+utteranceSeq.incrementAndGet();
+        boolean queued=false;
         try {
-            ensureMinStreamVolume(usage);
+            // One read: destruct() nulls the field from another thread, and this makes three calls.
+            final TextToSpeech gine=engine;
+            final int speakResult;
+            // An utterance is now several queue calls. Unlocked, a second speak() could flush
+            // between this one's lead-in and its words, and these older words would then be
+            // appended after the newer ones instead of being replaced by them. Claiming inside
+            // the lock keeps the focus owner the utterance that was queued last.
+            // Held until onDone/onError (15s ceiling): without it the CPU may doze between the
+            // engine accepting the utterance and it actually playing.
             if (ttsWakeLock != null && !ttsWakeLock.isHeld()) ttsWakeLock.acquire(15_000L);
-            int speakResult = (android.os.Build.VERSION.SDK_INT >= 21)
-                    ? engine.speak(message, TextToSpeech.QUEUE_FLUSH, null, message)
-                    : engine.speak(message, TextToSpeech.QUEUE_FLUSH, null);
-            if (speakResult == TextToSpeech.SUCCESS) {
-                consecutiveSpeakFailures = 0;
+            synchronized(queueLock) {
+            synchronized(focus) {
+                lastWordsId=wordsId;
+                focus.claim(wordsId,!notifyfocus);
+                }
+            speakResult=LeadIn.queue(new LeadIn.Engine() {
+                @Override
+                public int playEarcon(String earcon,int queueMode,String utteranceId) {
+                    return gine.playEarcon(earcon,queueMode,null,utteranceId);
+                    }
+                @Override
+                public int speak(String text,int queueMode,String utteranceId) {
+                    return gine.speak(text,queueMode,null,utteranceId);
+                    }
+                },message,wordsId,chime);
+                }
+            if(speakResult==TextToSpeech.SUCCESS) {
+                queued=true;
+                health.record(true,engineReady);
                 if(doLog) {Log.i(LOG_ID,"success speak "+message);}
                 return true;
                 }
              else {
-                consecutiveSpeakFailures++;
-                Log.e(LOG_ID,"failed speak "+message+" consecutiveFailures="+consecutiveSpeakFailures);
-                if (ttsWakeLock != null && ttsWakeLock.isHeld()) ttsWakeLock.release();
+                health.record(false,engineReady);
+                Log.e(LOG_ID,"failed speak "+message+" consecutiveFailures="+health.consecutiveFailures());
                 }
             }
         catch(Throwable th) {
-            // A dead/unbound TTS engine can fail by throwing (e.g. a dead Binder)
-            // rather than returning a non-SUCCESS result code - count it the same
-            // way, or needsReinit() never trips for that failure mode.
-            consecutiveSpeakFailures++;
-            if (ttsWakeLock != null && ttsWakeLock.isHeld()) ttsWakeLock.release();
+            // A dead/unbound TTS engine can fail by throwing (e.g. a dead Binder) rather than
+            // returning a non-SUCCESS result - count it the same way, or needsReinit() never
+            // trips for that failure mode.
+            health.record(false,engineReady);
             Log.stack(LOG_ID,"speak failed",th);
+            }
+        finally {
+            // Nothing will call onDone for words that were never queued, and the listener
+            // ignores the lead-in, so the focus taken above is ours to give back - and so is
+            // the wake lock.
+            if(!queued) {
+                focus.release(wordsId);
+                if (ttsWakeLock != null && ttsWakeLock.isHeld()) ttsWakeLock.release();
+                }
             }
         }
     return false;
     }
-static boolean notifyfocus=false;
+
+/** Held across every write to the engine's queue, so one utterance's items stay together. */
+private final Object queueLock=new Object();
+
+/** Static, as the focus it tracks is: a replaced Talker's late callbacks must not release it. */
+private static final SpeechFocus focus=new SpeechFocus(new SpeechAudioFocus());
+private static final java.util.concurrent.atomic.AtomicLong utteranceSeq=new java.util.concurrent.atomic.AtomicLong();
+/** The words this Talker last claimed focus for, released by destruct(). */
+private volatile String lastWordsId;
+
+/** Transfer outstanding speech and the closing delay before dropping alarm focus. */
+static SpeechFocus.Hold finishAlarmFocus(boolean closingAnnouncement) {
+    synchronized(focus) {
+        notifyfocus=false;
+        return focus.handoff(closingAnnouncement,Notify::doTurnFocusoff);
+    }
+}
+
+private static final String PREFS="tk.glucodata_preferences";
+private static final String KEY_CHIME="voice_chime_before_glucose";
+
+/** Whether glucose announcements start with a short chime. Off unless the user turns it on. */
+public static boolean getChimeBeforeGlucose(Context context) {
+    return context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).getBoolean(KEY_CHIME,false);
+    }
+
+public static void setChimeBeforeGlucose(Context context,boolean chime) {
+    context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putBoolean(KEY_CHIME,chime).apply();
+    }
+
+// Tracks real engine health, as opposed to istalking() which only checks that
+// SuperGattCallback.talker is non-null. A talker object surviving a TTS-service disconnect
+// (e.g. com.google.android.tts auto-updating overnight, which unbinds the TextToSpeech
+// connection permanently until reconstructed) still passes istalking(), so nothing ever healed
+// it. Observed in the field: "TextToSpeech: Disconnected from TTS engine" once after a
+// com.google.android.tts package REPLACE, then 172 consecutive "failed speak"/"not bound to TTS
+// engine" results with zero recovery over 4+ days. Refusals before onInit are not counted -
+// see SpeakHealth.record().
+private final SpeakHealth health=new SpeakHealth();
+
+/** True once repeated real speak failures show the engine is dead and must be reconstructed. */
+public boolean needsReinit() {
+    return health.needsReinit();
+    }
+static volatile boolean notifyfocus=false;
 //private static final AudioAttributes notification_audio = (new AudioAttributes.Builder()) .setLegacyStreamType(TextToSpeech.Engine.DEFAULT_STREAM) .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH) .build(); 
 //private static final AudioAttributes notification_audio =(android.os.Build.VERSION.SDK_INT >= 21)?new AudioAttributes.Builder().setUsage(isWearable? USAGE_ASSISTANCE_SONIFICATION:USAGE_NOTIFICATION ) .build():null;
 //private static final AudioAttributes notification_audio = notification_audio;
@@ -710,17 +846,18 @@ static boolean notifyfocus=false;
  * afterwards. This is the overload the alarm path uses.
  *
  * <p>Reads {@code engine} into a local: {@link #destruct} nulls it from another thread, so the
- * two setAudioAttributes() calls that bracket the utterance could each dereference null while
- * an alarm was being announced. The single-argument {@link #speak(String)} already swallows
- * that via its own try/catch; this overload did not, so the throw escaped onto the caller's
- * thread — for {@link Notify} that is a scheduler thread mid-alarm.
+ * two setAudioAttributes() calls bracketing the utterance could each dereference null while an
+ * alarm was being announced. The single-argument {@link #speak(String)} swallows that in its own
+ * try/catch; this overload did not, so the throw escaped onto the caller's thread - for
+ * {@link Notify} that is a scheduler thread mid-alarm.
  *
- * @return true only when the engine accepted the utterance, i.e. when an
- *         {@link UtteranceProgressListener} callback is guaranteed to follow. Callers that
- *         took transient audio focus before calling must release it themselves on false:
- *         nothing was queued, so no onDone/onError will ever arrive to do it for them.
+ * @return true only when the engine accepted the utterance. See {@link #speak(String)}.
  */
 public boolean speak(String message, AudioAttributes attr) {
+    return speak(message,attr,false);
+    }
+
+boolean speak(String message, AudioAttributes attr, boolean chime) {
     if(DontTalk)
         return false;
     final TextToSpeech gine=engine;
@@ -730,14 +867,17 @@ public boolean speak(String message, AudioAttributes attr) {
         }
     final boolean override=android.os.Build.VERSION.SDK_INT >= minandroid && attr!=notification_audio;
     boolean spoken=false;
+    // Locked so another speak() cannot queue under these attributes, or restore them, between
+    // the override and this utterance. queueSpeech() takes the same lock again.
+    synchronized(queueLock) {
     try {
-        if(override) {
-            gine.setAudioAttributes(attr);
-            }
+        // Refresh even the default attributes: the Media setting can change while this
+        // engine stays alive. Otherwise it keeps speaking on its old stream until restart.
+        gine.setAudioAttributes(attr);
         // Guard the stream this call is actually about to use, not the persisted
-        // Natives.getSoundType() - see ensureMinStreamVolume(int)'s javadoc. attr can be
-        // null on the pre-Lollipop path where override is always false.
-        spoken=speak(message, attr!=null ? attr.getUsage() : Natives.getSoundType());
+        // Natives.getSoundType() - see ensureMinStreamVolume(int)'s javadoc.
+        ensureMinStreamVolume(attr!=null ? attr.getUsage() : Natives.getSoundType());
+        spoken=queueSpeech(message,chime);
         }
     catch(Throwable th) {
         Log.stack(LOG_ID,"speak(message,attr)",th);
@@ -754,28 +894,11 @@ public boolean speak(String message, AudioAttributes attr) {
                 }
             }
          }
+        }
     return spoken;
     }
+// volatile: written and read from the announce path and the settings/UI thread alike.
 volatile static long nexttime=0L;
-
-// Tracks real engine health, as opposed to istalking() which only checks that
-// SuperGattCallback.talker is non-null. A talker object surviving a TTS-service
-// disconnect (e.g. com.google.android.tts auto-updating overnight, which unbinds
-// the TextToSpeech connection permanently until reconstructed) still passes
-// istalking(), so the LossOfSensorAlarm watchdog's recreate-on-loss guard
-// (SuperGattCallback.initAlarmTalk) never fired to heal it — confirmed in
-// trace_speak.log/logcat_speak.txt 2026-08-21..25: "TextToSpeech: Disconnected
-// from TTS engine" once at 01:25 after a com.google.android.tts package REPLACE,
-// then 172 consecutive "failed speak"/"not bound to TTS engine" results with
-// zero recovery over 4+ days. speak() increments this on any non-SUCCESS
-// result and resets it on success; needsReinit() lets callers force a recreate
-// once a real, repeated failure is observed, rather than churning on every
-// watchdog tick (that was the prior, now-fixed, bug).
-private volatile int consecutiveSpeakFailures = 0;
-private static final int REINIT_FAILURE_THRESHOLD = 2;
-boolean needsReinit() {
-    return consecutiveSpeakFailures >= REINIT_FAILURE_THRESHOLD;
-}
 
 /** Guards the announcement slot: nexttime, lastClaimAt and the cursep a claim is computed from
  *  move together. selspeak() runs on the BLE callback thread and setSeparationMs() on the UI
@@ -837,7 +960,7 @@ void selspeak(String message) {
                 nexttime=AnnounceSlot.nextSlotAfterAttempt(now,sep,true);
                 lastClaimAt=now;
                 }
-            if(!speak(message)) {
+            if(!speak(message,getChimeBeforeGlucose(Applic.app))) {
                 final long retry=AnnounceSlot.nextSlotAfterAttempt(now,sep,false);
                 synchronized(slotLock) {
                     nexttime=AnnounceSlot.slotAfterRefusal(nexttime,lastClaimAt,now,retry);
@@ -954,8 +1077,8 @@ private static void cleanupConfigOverlay(MainActivity context, View layout) {
     tk.glucodata.help.hidekeyboard(context);
     removeContentView(layout);
     spinner=null;
-    if(Menus.on)
-        Menus.show(context);
+    if(LegacyScreensAccess.getMenusOn())
+        LegacyScreensAccess.get().openMenus(context);
     context.lightBars(!getInvertColors( ));
     }
 
@@ -1053,6 +1176,7 @@ private static View makeConfigView(MainActivity context, boolean overlayMode, Ru
         if(position!=curProfile) {
            Natives.setProfile(position);
            SuperGattCallback.initAlarmTalk();
+           VoiceReadings.changed();
            if(overlayMode) {
                MainActivity.doonback();
                config(context);
@@ -1187,23 +1311,27 @@ private static View makeConfigView(MainActivity context, boolean overlayMode, Ru
             SuperGattCallback.endtalk();
             }
         Natives.saveVoice(curspeed,curpitch,(int)(cursep/1000L),voicepos,SuperGattCallback.dotalk);
+        if(SuperGattCallback.dotalk)
+            VoiceReadings.markUsed(context);
+        VoiceReadings.changed();
 
         if(onClose!=null)
             onClose.run();
         });
     test.setOnClickListener(v->  {
         var current = CurrentDisplaySource.resolveCurrent(Notify.glucosetimeout);
-        var say=current!=null?current.getSpeechPrimaryStr():context.getString(R.string.tts_missed_readings);
+        var say=current!=null?GlucoseSpeech.format(context,current):context.getString(R.string.tts_missed_readings);
         getvalues.run();
         if(istalking()) {
             var talk=SuperGattCallback.talker;
             if(talk!=null) {
                 talk.setvalues();
                 talk.setvoice();
-                talk.speak(say);
+                talk.speak(say,getChimeBeforeGlucose(context));
                 return;
                 }
             }
+        playchime=getChimeBeforeGlucose(context);
         playstring=say;
         SuperGattCallback.newtalker(context);
         });

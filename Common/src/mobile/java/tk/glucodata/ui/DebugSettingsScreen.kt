@@ -13,12 +13,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.*
 import tk.glucodata.ui.components.StyledSwitch
 import androidx.compose.runtime.*
@@ -42,6 +36,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tk.glucodata.LogSanitizer
+import tk.glucodata.ui.symbols.Symbols
 import tk.glucodata.Natives
 import tk.glucodata.R
 import java.io.File
@@ -126,7 +121,7 @@ fun DebugSettingsScreen(navController: NavController) {
                 title = { Text(context.getString(R.string.debug_logs_title)) },
                 navigationIcon = {
                     IconButton(onClick = { navController.popBackStack() }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        Icon(Symbols.ArrowBackFilled, contentDescription = "Back")
                     }
                 },
                 actions = {
@@ -134,13 +129,13 @@ fun DebugSettingsScreen(navController: NavController) {
                         if (logType == LogType.TRACE) Natives.zeroLog() else Natives.zeroLogcat()
                         logContent = "Cleared."
                     }) {
-                        Icon(Icons.Default.Delete, contentDescription = context.getString(R.string.clear))
+                        Icon(Symbols.DeleteFilled, contentDescription = context.getString(R.string.clear))
                     }
                     // Copy all visible log content to clipboard (unsanitized — user's own data)
                     IconButton(onClick = {
                         clipboardManager.setText(AnnotatedString(logContent))
                     }) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = context.getString(R.string.copy_log))
+                        Icon(Symbols.ContentCopyFilled, contentDescription = context.getString(R.string.copy_log))
                     }
                     // Share sanitized log via system share sheet
                     IconButton(onClick = {
@@ -180,13 +175,13 @@ fun DebugSettingsScreen(navController: NavController) {
                             }
                         }
                     }) {
-                        Icon(Icons.Default.Share, contentDescription = context.getString(R.string.share_log))
+                        Icon(Symbols.ShareFilled, contentDescription = context.getString(R.string.share_log))
                     }
                     IconButton(onClick = {
                         val name = if (logType == LogType.TRACE) "trace.log" else "logcat.txt"
                         saveLauncher.launch(name)
                     }) {
-                        Icon(Icons.Default.Save, contentDescription = context.getString(R.string.save))
+                        Icon(Symbols.SaveFilled, contentDescription = context.getString(R.string.save))
                     }
                 }
             )

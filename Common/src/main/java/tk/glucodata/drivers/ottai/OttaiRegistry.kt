@@ -14,6 +14,10 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
+import android.provider.Settings
+import java.security.SecureRandom
+import java.util.UUID
 import tk.glucodata.Log
 import tk.glucodata.Natives
 import tk.glucodata.SensorBluetooth
@@ -21,10 +25,29 @@ import tk.glucodata.SensorIdentity
 import tk.glucodata.SuperGattCallback
 import tk.glucodata.drivers.ManagedSensorUiSignals
 
+/**
+ * Ottai's older responses use epoch milliseconds, while the CN V3 bind response echoes the
+ * official request's epoch-seconds activeTime. Keep the persistence/export contract uniformly ms.
+ */
+internal fun normalizeOttaiActiveTimeMs(value: Long): Long =
+    if (value in 1L..9_999_999_999L) value * 1_000L else value
+
 object OttaiRegistry {
+
+    enum class SessionProfile {
+        WATCH,
+        CN_PHONE,
+        /** Ottai Global's phone app identity (appName "ottai"); see OttaiCloudClient.sessionIdentity. */
+        GLOBAL_PHONE,
+    }
     private const val TAG = OttaiConstants.TAG
     private const val PREFS_NAME = "tk.glucodata_preferences"
     private const val PREF_DRAFT_SENSORS_KEY = "ottai_draft_sensors"
+    private const val PREF_V3_BOOTSTRAP_PENDING_PREFIX = "ottai_v3_bootstrap_pending_"
+    private const val CN_COMMON_DEVICE_ID_LENGTH = 32
+    private const val CN_COMMON_DEVICE_ID_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    private const val CN_COMMON_NATIVE_PREFIX = "n:"
+    private const val CN_COMMON_GENERATED_PREFIX = "g:"
     // Pre-1.0.6-merge key for the accepted lifetime; read once by loadAcceptedMaxActive migration.
     private const val LEGACY_ACTIVATED_MAXACTIVE_PREFIX = "ottai_activated_maxactive_"
     // ~1 min cadence: 9000 samples is about 6 days of temperature, matching Anytime.
@@ -52,6 +75,8 @@ object OttaiRegistry {
         val activeExpireTimeMs: Long = 0L,
         val retainTimeMs: Long = 0L,
         val preheatPeriodMs: Long = 0L,
+        val calibrationValueK: Double? = null,
+        val calibrationValueB: Double? = null,
     ) {
         val authKeys: List<ByteArray>? get() = OttaiCrypto.parseAuthKeys(keyAHex)
         val coefficients: List<Double>
@@ -112,6 +137,33 @@ object OttaiRegistry {
         prefs(c).edit().putString(OttaiConstants.PREF_API_BASE, v).apply()
     }
 
+    /** Missing means a legacy token issued to the recovered watch client. Never relabel tokens. */
+    internal fun parseSessionProfile(stored: String?): SessionProfile =
+        runCatching { SessionProfile.valueOf(stored ?: SessionProfile.WATCH.name) }
+            .getOrDefault(SessionProfile.WATCH)
+
+    @JvmStatic fun loadSessionProfile(c: Context): SessionProfile =
+        parseSessionProfile(prefs(c).getString(OttaiConstants.PREF_SESSION_PROFILE, null))
+
+    @JvmStatic fun saveSessionProfile(c: Context, profile: SessionProfile?) {
+        prefs(c).edit().apply {
+            if (profile == null) remove(OttaiConstants.PREF_SESSION_PROFILE)
+            else putString(OttaiConstants.PREF_SESSION_PROFILE, profile.name)
+        }.apply()
+    }
+
+    /** Device version the CN V3 validate call accepted for [sensorId]; bindV3 must repeat it. */
+    @JvmStatic fun saveLastValidatedDeviceVersion(c: Context, sensorId: String, version: String) {
+        val v = version.trim()
+        if (sensorId.isBlank() || v.isEmpty()) return
+        prefs(c).edit().putString(lastValidatedVersionKey(sensorId), v).apply()
+    }
+
+    @JvmStatic fun loadLastValidatedDeviceVersion(c: Context, sensorId: String): String? =
+        prefs(c).getString(lastValidatedVersionKey(sensorId), null)?.trim()?.ifEmpty { null }
+
+    private fun lastValidatedVersionKey(sensorId: String) = "ottai_v3_validated_version_$sensorId"
+
     /** Stable per-install device id used in the cloud signature + deviceId header. */
     @JvmStatic
     fun loadOrCreateDeviceId(c: Context): String {
@@ -121,6 +173,85 @@ object OttaiRegistry {
         prefs(c).edit().putString(OttaiConstants.PREF_SELF_DEVICE_ID, generated).apply()
         return generated
     }
+
+    /**
+     * The CN phone SDK stores the suffix of its common_uniqueid. The official format is
+     * appName:a:n:<native UUID> when Android supplies a stable native ID, or
+     * appName:a:g:<32-character fallback> otherwise. The appName:a: part is added by the
+     * request identity formatter, so callers that sign legacy CN requests and callers that build
+     * the common header use the same suffix without double-prefixing it.
+     */
+    @JvmStatic
+    fun loadCnHeaderDeviceId(c: Context): String {
+        val p = prefs(c)
+        val existing = p.getString(OttaiConstants.PREF_CN_COMMON_DEVICE_ID, null)
+        cnHeaderDeviceId(existing, "").takeIf { it.isNotEmpty() }?.let { normalized ->
+            if (existing?.trim() != normalized) {
+                p.edit().putString(OttaiConstants.PREF_CN_COMMON_DEVICE_ID, normalized).apply()
+            }
+            return normalized
+        }
+        val native = nativeCnDeviceId(
+            androidId = runCatching {
+                Settings.Secure.getString(c.contentResolver, Settings.Secure.ANDROID_ID)
+            }.getOrNull(),
+            board = Build.BOARD,
+            brand = Build.BRAND,
+            device = Build.DEVICE,
+            model = Build.MODEL,
+            product = Build.PRODUCT,
+        )
+        val generated = native?.let { "$CN_COMMON_NATIVE_PREFIX$it" } ?: run {
+            val random = SecureRandom()
+            buildString(CN_COMMON_GENERATED_PREFIX.length + CN_COMMON_DEVICE_ID_LENGTH) {
+                append(CN_COMMON_GENERATED_PREFIX)
+                repeat(CN_COMMON_DEVICE_ID_LENGTH) {
+                    append(CN_COMMON_DEVICE_ID_ALPHABET[random.nextInt(CN_COMMON_DEVICE_ID_ALPHABET.length)])
+                }
+            }
+        }
+        p.edit().putString(OttaiConstants.PREF_CN_COMMON_DEVICE_ID, generated).apply()
+        return generated
+    }
+
+    /** Official DeviceUtil.c() native ID derivation, kept pure for regression testing. */
+    internal fun nativeCnDeviceId(
+        androidId: String?,
+        board: String,
+        brand: String,
+        device: String,
+        model: String,
+        product: String,
+    ): String? {
+        val id = androidId?.takeIf { it.isNotEmpty() && it != "9774d56d682e549c" } ?: return null
+        return UUID.nameUUIDFromBytes(
+            (id + board + brand + device + model + product).toByteArray(Charsets.UTF_8),
+        ).toString()
+    }
+
+    internal fun cnHeaderDeviceId(stored: String?, fallback: String): String {
+        val value = stored?.trim().orEmpty()
+        val suffix = value.removePrefix("ottai:a:")
+        if (isNativeCnDeviceId(suffix)) return "$CN_COMMON_NATIVE_PREFIX${suffix.substring(2)}"
+        if (isGeneratedCnDeviceId(suffix)) return "$CN_COMMON_GENERATED_PREFIX${suffix.substring(2)}"
+        // Migrate the pre-format random value without changing the install's stable identity.
+        if (suffix.length == CN_COMMON_DEVICE_ID_LENGTH &&
+            suffix.all { it in CN_COMMON_DEVICE_ID_ALPHABET }
+        ) {
+            return "$CN_COMMON_GENERATED_PREFIX$suffix"
+        }
+        return fallback
+    }
+
+    private fun isNativeCnDeviceId(value: String): Boolean {
+        if (!value.startsWith(CN_COMMON_NATIVE_PREFIX)) return false
+        return runCatching { UUID.fromString(value.substring(2)) }.isSuccess
+    }
+
+    private fun isGeneratedCnDeviceId(value: String): Boolean =
+        value.length == CN_COMMON_GENERATED_PREFIX.length + CN_COMMON_DEVICE_ID_LENGTH &&
+            value.startsWith(CN_COMMON_GENERATED_PREFIX) &&
+            value.drop(CN_COMMON_GENERATED_PREFIX.length).all { it in CN_COMMON_DEVICE_ID_ALPHABET }
 
     // ---- sensor record set ----
 
@@ -248,24 +379,72 @@ object OttaiRegistry {
         tk.glucodata.SensorIdentity.invalidateCaches()
     }
 
+    /**
+     * Takes the sensor out of active monitoring. Its credentials are not part of that: keyA,
+     * method, coefficient and the activation facts (everything [exportJson] carries) stay, and
+     * the record moves back to the drafts, so it is listed under saved credentials and can be
+     * connected again offline. Losing them is unrecoverable for a sensor whose account binding
+     * is gone or that was never saved to a file (2026-10-16, SyAi 54DCE9C96891). Releasing the
+     * cloud binding is the wizard's explicit Unbind action, never a side effect of this.
+     */
     @JvmStatic
     fun removeSensor(context: Context, sensorId: String?) {
         val id = sensorId?.trim() ?: return
         val canonical = OttaiConstants.canonicalSensorId(id).ifEmpty { id }
-        // When this sensor started is the one fact removal must not destroy. It takes a BLE
-        // session to re-derive, and the cloud does not reliably carry it — a re-bind answers with
-        // activeTime = now, or with nothing at all. Wiped, a sensor two weeks into its life came
-        // back from a remove/re-add reading "Ready to activate" and offering to start warmup
-        // (2026-08-07, 6CA04230E260, real start 2026-07-23).
-        //
-        // Carry it into the provisional slot, whose meaning is exactly "a start recovered locally
-        // that the cloud has not confirmed": a later cloud activeTime still overrides it, and it
-        // cannot resurrect the sensor on its own, because every managed-connection path reaches
-        // it only through a persisted record that this call just deleted.
+        val (removed, remaining) = persistedRecords(context).partition { it.matchesId(canonical) }
+        // The native mirror shell stays in Natives.activeSensors() under its short name (the last
+        // 7 of the 12 hex). With the record gone nothing claims that name, so SensorBluetooth
+        // rebuilt it as a generic Libre callback: a paused card titled with a cut-off id that
+        // needed a second Disconnect (2026-10-10, 8871A25). Finish it while the record still
+        // exists; a re-added sensor revives it on its first native write.
+        // WearSync2 removes the record before SensorBluetooth.sensorEnded() frees callbacks.
+        // Stop and drain them here while aliases still resolve to their owner; otherwise an
+        // in-flight native write can revive the shell after it has been finished.
+        SensorBluetooth.mygatts().filterIsInstance<OttaiBleManager>()
+            .filter { callback -> removed.any { callback.matchesManagedSensorId(it.sensorId) } }
+            .forEach { it.stopForRemoval() }
+        removed.forEach { finishNativeShell(it.sensorId) }
+        writeRecords(context, remaining)
+        writeRecords(
+            context,
+            draftRecords(context).filter { draft -> removed.none { it.matchesId(draft.sensorId) } } + removed,
+            PREF_DRAFT_SENSORS_KEY,
+        )
+        // Only this session's cursors and transient state go. The start and accepted lifetime stay
+        // with the credentials: a sensor two weeks into its life that lost them came back from a
+        // remove/re-add reading "Ready to activate" (2026-08-07, 6CA04230E260), and a 28-day unit
+        // fell back to the 15-day rated default and read as EXPIRED.
+        prefs(context).edit().apply {
+            listOf(
+                OttaiConstants.PREF_LAST_DATA_NO_PREFIX,
+                OttaiConstants.PREF_LAST_PUBLISHED_GLUCOSE_PREFIX,
+                OttaiConstants.PREF_ACTIVATION_ATTEMPTED_PREFIX,
+                OttaiConstants.PREF_CONTINUITY_BASELINE_PREFIX,
+                OttaiConstants.PREF_HISTORY_HOLES_PREFIX,
+                OttaiConstants.PREF_TEMPERATURE_HISTORY_PREFIX,
+                PREF_V3_BOOTSTRAP_PENDING_PREFIX,
+            ).forEach { remove(it + canonical) }
+            remove(lastValidatedVersionKey(canonical))
+        }.apply()
+    }
+
+    /**
+     * The explicit "Remove credentials and unbind" choice, for a sensor [removeSensor] has already
+     * taken out of monitoring: drops the saved draft and its auth material. When it started and
+     * the lifetime it accepted still survive, in the provisional slot and PREF_ACCEPTED_MAX_ACTIVE,
+     * so a re-import of the same sensor does not read as unactivated or as a 15-day unit.
+     */
+    @JvmStatic
+    fun forgetCredentials(context: Context, sensorId: String?) {
+        val id = sensorId?.trim() ?: return
+        val canonical = OttaiConstants.canonicalSensorId(id).ifEmpty { id }
+        if (findRecord(context, canonical) != null) {
+            Log.w(TAG, "forgetCredentials($canonical) refused: still a managed sensor")
+            return
+        }
         val recoveredStartMs = loadMaterials(context, canonical).activeTimeMs
             .takeIf { it > 0L }
             ?: loadProvisionalActiveTime(context, canonical)
-        writeRecords(context, persistedRecords(context).filter { !it.matchesId(canonical) })
         writeRecords(
             context,
             draftRecords(context).filter { !it.matchesId(canonical) },
@@ -275,47 +454,62 @@ object OttaiRegistry {
             listOf(
                 OttaiConstants.PREF_KEYA_PREFIX, OttaiConstants.PREF_METHOD_PREFIX,
                 OttaiConstants.PREF_COEFF_PREFIX, OttaiConstants.PREF_ACTIVE_TIME_PREFIX,
-                OttaiConstants.PREF_PROVISIONAL_ACTIVE_TIME_PREFIX,
                 OttaiConstants.PREF_ACTIVE_EXPIRE_PREFIX, OttaiConstants.PREF_RETAIN_TIME_PREFIX,
-                // PREF_ACCEPTED_MAX_ACTIVE is deliberately NOT in this list: it is the lifetime
-                // the sensor itself accepted at activation, kept for the same reason as the start
-                // below. Dropping it sends an extended 28-day unit back to the 15-day rated
-                // default, which reads as EXPIRED partway through a working sensor.
-                OttaiConstants.PREF_PREHEAT_PERIOD_PREFIX,
-                OttaiConstants.PREF_DEVICE_VERSION_PREFIX, OttaiConstants.PREF_LAST_DATA_NO_PREFIX,
-                OttaiConstants.PREF_DEVICE_ID_PREFIX, OttaiConstants.PREF_ACTIVATION_ATTEMPTED_PREFIX,
-                OttaiConstants.PREF_CONTINUITY_BASELINE_PREFIX,
-                OttaiConstants.PREF_HISTORY_HOLES_PREFIX,
-                LEGACY_ACTIVATED_MAXACTIVE_PREFIX,
-                OttaiConstants.PREF_TEMPERATURE_HISTORY_PREFIX,
+                OttaiConstants.PREF_PREHEAT_PERIOD_PREFIX, OttaiConstants.PREF_DEVICE_VERSION_PREFIX,
+                OttaiConstants.PREF_DEVICE_ID_PREFIX,
+                OttaiConstants.PREF_CALIBRATION_K_PREFIX, OttaiConstants.PREF_CALIBRATION_B_PREFIX,
             ).forEach { remove(it + canonical) }
         }.apply()
         saveProvisionalActiveTime(context, canonical, recoveredStartMs)
+        Log.i(TAG, "forgot credentials of $canonical")
+    }
+
+    private fun finishNativeShell(sensorId: String) {
+        runCatching { Natives.finishSensorById(sensorId) }
+            .onSuccess { finished -> if (finished) Log.i(TAG, "finished native shell of $sensorId") }
+            .onFailure { Log.stack(TAG, "finishNativeShell($sensorId)", it) }
     }
 
     // ---- per-sensor materials ----
 
     @JvmStatic
-    fun saveMaterials(context: Context, sensorId: String, m: DeviceMaterials) {
+    fun saveMaterials(context: Context, sensorId: String, m: DeviceMaterials): Boolean {
         val id = resolveCanonicalSensorId(context, sensorId)
             ?: OttaiConstants.canonicalSensorId(sensorId).ifEmpty { sensorId }
         val existing = loadMaterials(context, id)
         val coefficient = m.coefficient.ifBlank { existing.coefficient }
         val method = OttaiMethodDefaults.resolve(m.method.ifBlank { existing.method }, coefficient)
-        prefs(context).edit().apply {
+        val activeExpireTimeMs = OttaiConstants.sanitizeActiveExpireMs(m.activeExpireTimeMs)
+        val saved = prefs(context).edit().apply {
             putString(OttaiConstants.PREF_KEYA_PREFIX + id, m.keyAHex)
             putString(OttaiConstants.PREF_METHOD_PREFIX + id, method)
             putString(OttaiConstants.PREF_COEFF_PREFIX + id, coefficient)
-            putLong(OttaiConstants.PREF_ACTIVE_TIME_PREFIX + id, m.activeTimeMs)
-            putLong(OttaiConstants.PREF_ACTIVE_EXPIRE_PREFIX + id, m.activeExpireTimeMs)
+            putLong(
+                OttaiConstants.PREF_ACTIVE_TIME_PREFIX + id,
+                normalizeOttaiActiveTimeMs(m.activeTimeMs),
+            )
+            if (activeExpireTimeMs > 0L) {
+                putLong(OttaiConstants.PREF_ACTIVE_EXPIRE_PREFIX + id, activeExpireTimeMs)
+            } else {
+                remove(OttaiConstants.PREF_ACTIVE_EXPIRE_PREFIX + id)
+            }
             putLong(OttaiConstants.PREF_RETAIN_TIME_PREFIX + id, m.retainTimeMs)
             putLong(OttaiConstants.PREF_PREHEAT_PERIOD_PREFIX + id, m.preheatPeriodMs)
             putString(OttaiConstants.PREF_DEVICE_VERSION_PREFIX + id, m.deviceVersion)
+            putString(OttaiConstants.PREF_CALIBRATION_K_PREFIX + id, m.calibrationValueK?.takeIf { it.isFinite() }?.toString())
+            putString(OttaiConstants.PREF_CALIBRATION_B_PREFIX + id, m.calibrationValueB?.takeIf { it.isFinite() }?.toString())
             putInt(OttaiConstants.PREF_DEVICE_ID_PREFIX + id, m.deviceId)
-        }.apply()
+        }.commit()
+        if (!saved) {
+            Log.w(OttaiConstants.TAG, "failed to persist materials for $id")
+            return false
+        }
+        Log.i(OttaiConstants.TAG, "persisted materials for $id")
+        setV3CredentialBootstrapPending(context, id, false)
         // Stored auth material decides which record findRecord prefers, which feeds the memoized
         // SensorIdentity.resolveAppSensorId — refresh it so a newly-material-backed id resolves.
         tk.glucodata.SensorIdentity.invalidateCaches()
+        return true
     }
 
     @JvmStatic
@@ -328,16 +522,32 @@ object OttaiRegistry {
             p.getString(OttaiConstants.PREF_METHOD_PREFIX + id, null).orEmpty(),
             coefficient,
         )
+        val activeTimeKey = OttaiConstants.PREF_ACTIVE_TIME_PREFIX + id
+        val storedActiveTime = p.getLong(activeTimeKey, 0L)
+        val activeTimeMs = normalizeOttaiActiveTimeMs(storedActiveTime)
+        if (activeTimeMs != storedActiveTime) {
+            p.edit().putLong(activeTimeKey, activeTimeMs).apply()
+            Log.w(TAG, "migrated activeTime seconds to milliseconds for $id")
+        }
+        val activeExpireKey = OttaiConstants.PREF_ACTIVE_EXPIRE_PREFIX + id
+        val storedActiveExpire = p.getLong(activeExpireKey, 0L)
+        val activeExpireTimeMs = OttaiConstants.sanitizeActiveExpireMs(storedActiveExpire)
+        if (activeExpireTimeMs != storedActiveExpire) {
+            p.edit().remove(activeExpireKey).apply()
+            Log.w(TAG, "removed invalid activeExpire duration for $id")
+        }
         return DeviceMaterials(
             keyAHex = p.getString(OttaiConstants.PREF_KEYA_PREFIX + id, null).orEmpty(),
             method = method,
             coefficient = coefficient,
-            activeTimeMs = p.getLong(OttaiConstants.PREF_ACTIVE_TIME_PREFIX + id, 0L),
-            activeExpireTimeMs = p.getLong(OttaiConstants.PREF_ACTIVE_EXPIRE_PREFIX + id, 0L),
+            activeTimeMs = activeTimeMs,
+            activeExpireTimeMs = activeExpireTimeMs,
             retainTimeMs = p.getLong(OttaiConstants.PREF_RETAIN_TIME_PREFIX + id, 0L),
             preheatPeriodMs = p.getLong(OttaiConstants.PREF_PREHEAT_PERIOD_PREFIX + id, 0L),
             deviceVersion = p.getString(OttaiConstants.PREF_DEVICE_VERSION_PREFIX + id, null).orEmpty(),
             deviceId = p.getInt(OttaiConstants.PREF_DEVICE_ID_PREFIX + id, 0),
+            calibrationValueK = p.getString(OttaiConstants.PREF_CALIBRATION_K_PREFIX + id, null)?.toDoubleOrNull()?.takeIf { it.isFinite() },
+            calibrationValueB = p.getString(OttaiConstants.PREF_CALIBRATION_B_PREFIX + id, null)?.toDoubleOrNull()?.takeIf { it.isFinite() },
         )
     }
 
@@ -350,7 +560,10 @@ object OttaiRegistry {
     @JvmStatic fun saveActiveTimeMs(c: Context, id: String, activeTimeMs: Long) {
         val canonical = resolveCanonicalSensorId(c, id)
             ?: OttaiConstants.canonicalSensorId(id).ifEmpty { id }
-        prefs(c).edit().putLong(OttaiConstants.PREF_ACTIVE_TIME_PREFIX + canonical, activeTimeMs).apply()
+        prefs(c).edit().putLong(
+            OttaiConstants.PREF_ACTIVE_TIME_PREFIX + canonical,
+            normalizeOttaiActiveTimeMs(activeTimeMs),
+        ).apply()
     }
 
     @JvmStatic fun loadProvisionalActiveTime(c: Context, id: String): Long =
@@ -370,25 +583,33 @@ object OttaiRegistry {
     @JvmStatic fun loadAcceptedMaxActive(c: Context, id: String): Long {
         val canonical = OttaiConstants.canonicalSensorId(id)
         val current = prefs(c).getLong(OttaiConstants.PREF_ACCEPTED_MAX_ACTIVE_PREFIX + canonical, 0L)
-        if (current > 0L) return current
+        val sanitizedCurrent = OttaiConstants.sanitizeActiveExpireMs(current)
+        if (sanitizedCurrent > 0L) return sanitizedCurrent
+        if (current != 0L) {
+            prefs(c).edit().remove(OttaiConstants.PREF_ACCEPTED_MAX_ACTIVE_PREFIX + canonical).apply()
+        }
         // Lazy migration: pre-1.0.6-merge builds persisted the accepted lifetime under the
         // dropped PREF_ACTIVATED_MAXACTIVE_PREFIX key. Rewrite it under the new key once so an
         // upgraded install doesn't lose an extended sensor's real accepted lifetime.
         val legacy = prefs(c).getLong(LEGACY_ACTIVATED_MAXACTIVE_PREFIX + canonical, 0L)
-        if (legacy > 0L) {
+        val sanitizedLegacy = OttaiConstants.sanitizeActiveExpireMs(legacy)
+        if (sanitizedLegacy > 0L) {
             prefs(c).edit()
-                .putLong(OttaiConstants.PREF_ACCEPTED_MAX_ACTIVE_PREFIX + canonical, legacy)
+                .putLong(OttaiConstants.PREF_ACCEPTED_MAX_ACTIVE_PREFIX + canonical, sanitizedLegacy)
                 .remove(LEGACY_ACTIVATED_MAXACTIVE_PREFIX + canonical)
                 .apply()
+        } else if (legacy != 0L) {
+            prefs(c).edit().remove(LEGACY_ACTIVATED_MAXACTIVE_PREFIX + canonical).apply()
         }
-        return legacy
+        return sanitizedLegacy
     }
 
     @JvmStatic fun saveAcceptedMaxActive(c: Context, id: String, durationMs: Long) {
         val canonical = OttaiConstants.canonicalSensorId(id)
+        val sanitized = OttaiConstants.sanitizeActiveExpireMs(durationMs)
         prefs(c).edit().apply {
-            if (durationMs > 0L) {
-                putLong(OttaiConstants.PREF_ACCEPTED_MAX_ACTIVE_PREFIX + canonical, durationMs)
+            if (sanitized > 0L) {
+                putLong(OttaiConstants.PREF_ACCEPTED_MAX_ACTIVE_PREFIX + canonical, sanitized)
             } else {
                 remove(OttaiConstants.PREF_ACCEPTED_MAX_ACTIVE_PREFIX + canonical)
             }
@@ -406,10 +627,57 @@ object OttaiRegistry {
         prefs(c).edit().putBoolean(OttaiConstants.PREF_ACTIVATION_ATTEMPTED_PREFIX + OttaiConstants.canonicalSensorId(id), v).apply()
     }
 
+    @JvmStatic
+    fun isV3CredentialBootstrapPending(c: Context, id: String): Boolean =
+        prefs(c).getBoolean(
+            PREF_V3_BOOTSTRAP_PENDING_PREFIX + OttaiConstants.canonicalSensorId(id),
+            false,
+        )
+
+    @JvmStatic
+    fun setV3CredentialBootstrapPending(c: Context, id: String, pending: Boolean) {
+        val key = PREF_V3_BOOTSTRAP_PENDING_PREFIX + OttaiConstants.canonicalSensorId(id)
+        prefs(c).edit().apply {
+            if (pending) putBoolean(key, true) else remove(key)
+        }.apply()
+    }
+
     @JvmStatic fun loadLastDataNo(c: Context, id: String): Int =
         prefs(c).getInt(OttaiConstants.PREF_LAST_DATA_NO_PREFIX + OttaiConstants.canonicalSensorId(id), -1)
     @JvmStatic fun saveLastDataNo(c: Context, id: String, dataNo: Int) {
         prefs(c).edit().putInt(OttaiConstants.PREF_LAST_DATA_NO_PREFIX + OttaiConstants.canonicalSensorId(id), dataNo).apply()
+    }
+
+    @JvmStatic fun loadLastPublishedGlucoseAtMs(c: Context, id: String): Long =
+        prefs(c).getLong(
+            OttaiConstants.PREF_LAST_PUBLISHED_GLUCOSE_PREFIX + OttaiConstants.canonicalSensorId(id),
+            0L,
+        )
+
+    /**
+     * apply(), not commit(): this runs on the GATT callback, and a manager recreated in the same
+     * process reads the in-memory value as soon as apply returns.
+     */
+    @JvmStatic fun saveLastPublishedGlucoseAtMs(c: Context, id: String, sampleMs: Long) {
+        prefs(c).edit()
+            .putLong(
+                OttaiConstants.PREF_LAST_PUBLISHED_GLUCOSE_PREFIX + OttaiConstants.canonicalSensorId(id),
+                sampleMs,
+            )
+            .apply()
+    }
+
+    /**
+     * The sensor's learned BLE record layout, 0 when nothing has proved one yet.
+     *
+     * Persisted rather than kept per connection so the layout is right from the very first
+     * frame of the next session too — otherwise every reconnect spends its opening live
+     * notifies guessing, and a wrong guess silently drops those minutes.
+     */
+    @JvmStatic fun loadRecordSize(c: Context, id: String): Int =
+        prefs(c).getInt(OttaiConstants.PREF_RECORD_SIZE_PREFIX + OttaiConstants.canonicalSensorId(id), 0)
+    @JvmStatic fun saveRecordSize(c: Context, id: String, size: Int) {
+        prefs(c).edit().putInt(OttaiConstants.PREF_RECORD_SIZE_PREFIX + OttaiConstants.canonicalSensorId(id), size).apply()
     }
 
     /**
@@ -547,6 +815,8 @@ object OttaiRegistry {
             put("keyAHex", m.keyAHex)
             put("method", m.method)
             put("coefficient", m.coefficient)
+            put("calibrationValueK", m.calibrationValueK?.takeIf { it.isFinite() })
+            put("calibrationValueB", m.calibrationValueB?.takeIf { it.isFinite() })
             put("activeTimeMs", m.activeTimeMs)
             put("activeExpireTimeMs", m.activeExpireTimeMs)
             put("acceptedMaxActiveMs", loadAcceptedMaxActive(context, canonical))
@@ -573,20 +843,24 @@ object OttaiRegistry {
             context, id, o.optString("bleAddress"),
             o.optString("displayName").ifBlank { OttaiConstants.DEFAULT_DISPLAY_NAME },
         )
-        saveMaterials(
+        if (!saveMaterials(
             context, id,
             DeviceMaterials(
                 keyAHex = keyA,
                 method = o.optString("method"),
                 coefficient = o.optString("coefficient"),
-                activeTimeMs = o.optLong("activeTimeMs", 0L),
-                activeExpireTimeMs = o.optLong("activeExpireTimeMs", 0L),
+                activeTimeMs = normalizeOttaiActiveTimeMs(o.optLong("activeTimeMs", 0L)),
+                activeExpireTimeMs = OttaiConstants.sanitizeActiveExpireMs(
+                    o.optLong("activeExpireTimeMs", 0L),
+                ),
                 retainTimeMs = o.optLong("retainTimeMs", 0L),
                 preheatPeriodMs = o.optLong("preheatPeriodMs", 0L),
                 deviceVersion = o.optString("deviceVersion"),
                 deviceId = o.optInt("deviceId", 0),
+                calibrationValueK = o.optDouble("calibrationValueK", Double.NaN).takeIf { it.isFinite() },
+                calibrationValueB = o.optDouble("calibrationValueB", Double.NaN).takeIf { it.isFinite() },
             ),
-        )
+        )) return null
         // Older exports carry provisionalActiveTimeMs; ignore it rather than adopting another
         // device's guess as this one's activation start. A local live anchor establishes the real
         // start here, and until it does, no start beats a wrong one.
@@ -649,16 +923,21 @@ object OttaiRegistry {
         displayName: String? = null,
         activate: Boolean,
         activateIfNeeded: Boolean,
+        alreadyActive: Boolean = false,
     ): String? {
         val canonical = OttaiConstants.canonicalSensorId(sensorId).ifEmpty { sensorId }
         val activationWasAttempted = loadActivationAttempted(context, canonical)
         val armActivation = activate || activateIfNeeded
-        if (armActivation) {
+        if (armActivation || alreadyActive) {
             // Authorize the managed record before publishing it. updateDevices() can run
             // immediately after callback creation; without this marker it removes the
             // fresh sensor and closes its GATT before the first connection callback.
             setActivationAttempted(context, canonical, true)
+        }
+        if (armActivation) {
             OttaiBleManager.activateRequestedFor = canonical
+        } else if (alreadyActive && OttaiBleManager.activateRequestedFor == canonical) {
+            OttaiBleManager.activateRequestedFor = null
         }
         val stableId = addSensor(
             context,
@@ -668,7 +947,7 @@ object OttaiRegistry {
             connectNow = false,
         )
         if (stableId == null) {
-            if (armActivation) setActivationAttempted(context, canonical, activationWasAttempted)
+            if (armActivation || alreadyActive) setActivationAttempted(context, canonical, activationWasAttempted)
             if (armActivation && OttaiBleManager.activateRequestedFor == canonical) {
                 OttaiBleManager.activateRequestedFor = null
             }
@@ -684,6 +963,53 @@ object OttaiRegistry {
             )
         }
         return stableId
+    }
+
+    /**
+     * Fetch credentials through a wizard-owned GATT transaction. The manager is intentionally
+     * not added to SensorBluetooth.gattcallbacks and no managed record is written: only a draft
+     * address exists until cgmAuth + bindV3 have produced usable materials.
+     */
+    fun startV3CredentialBootstrap(
+        context: Context,
+        sensorId: String,
+        address: String,
+        onComplete: (DeviceMaterials?, OttaiCloudClient.CloudFailure?) -> Unit,
+    ): OttaiBleManager? {
+        val canonical = OttaiConstants.canonicalSensorId(sensorId).ifEmpty { sensorId }
+        val bleAddress = OttaiConstants.normalizeBleAddress(address, allowPlain = false)
+        if (canonical.isBlank() ||
+            bleAddress == null ||
+            loadLastValidatedDeviceVersion(context, canonical).isNullOrBlank() ||
+            !OttaiCloudClient.activeAuthSessionAvailable(context)
+        ) {
+            return null
+        }
+        saveDraftRecord(context, canonical, bleAddress, OttaiConstants.DEFAULT_DISPLAY_NAME)
+        // 39745902 briefly represented this transaction as a managed sensor. Demote that orphan
+        // locally (without cloud unbind) before retrying, otherwise saving keyA below would make
+        // the stale managed record visible again before the user's explicit Connect action.
+        if (!hasStoredAuthMaterial(context, canonical)) {
+            writeRecords(context, persistedRecords(context).filter { !it.matchesId(canonical) })
+            ManagedSensorUiSignals.markDeviceListDirty()
+            runCatching { SensorBluetooth.updateDevices() }
+        }
+        setV3CredentialBootstrapPending(context, canonical, true)
+        val manager = OttaiBleManager(canonical, 0L).also {
+            it.mActiveDeviceAddress = bleAddress
+            val adapter = runCatching {
+                (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+                    ?: BluetoothAdapter.getDefaultAdapter()
+            }.getOrNull()
+            it.mActiveBluetoothDevice = runCatching { adapter?.getRemoteDevice(bleAddress) }.getOrNull()
+            it.restoreFromPersistence(context)
+        }
+        return if (manager.beginV3CredentialBootstrap(onComplete)) {
+            manager
+        } else {
+            setV3CredentialBootstrapPending(context, canonical, false)
+            null
+        }
     }
 
     @JvmStatic

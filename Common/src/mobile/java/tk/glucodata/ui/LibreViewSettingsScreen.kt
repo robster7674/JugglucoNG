@@ -1,5 +1,8 @@
 package tk.glucodata.ui
 
+import tk.glucodata.ui.components.IconButtonTooltip
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -11,15 +14,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.Cloud
-import androidx.compose.material.icons.filled.Insights
-import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.ShowChart
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -33,7 +27,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -54,10 +47,12 @@ import kotlinx.coroutines.launch
 import tk.glucodata.Libre3NfcSettings
 import tk.glucodata.Natives
 import tk.glucodata.R
+import tk.glucodata.ui.components.AppTopBar
 import tk.glucodata.ui.components.CardPosition
 import tk.glucodata.ui.components.MasterSwitchCard
 import tk.glucodata.ui.components.SectionLabel
 import tk.glucodata.ui.components.SettingsSwitchItem
+import tk.glucodata.ui.symbols.Symbols
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -73,6 +68,7 @@ fun LibreViewSettingsScreen(navController: NavController) {
     var libreCurrent by remember { mutableStateOf(Natives.getLibreCurrent()) }
     var libreIsViewed by remember { mutableStateOf(Natives.getLibreIsViewed()) }
     var sendNumbers by remember { mutableStateOf(Natives.getSendNumbers()) }
+    var stopAtOfficialEnd by remember { mutableStateOf(Natives.getLibreOfficialEnd()) }
     var showPassword by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf(tk.glucodata.Libreview.getStatus()) }
     var accountId by remember { mutableLongStateOf(initialAccountId) }
@@ -108,10 +104,16 @@ fun LibreViewSettingsScreen(navController: NavController) {
         if (includeUploadPreference) {
             Natives.setuselibreview(isActive)
         }
-        Natives.setLibreCountry(if (isRussia) 4 else 0)
+        val currentCountry = Natives.getLibreCountry()
+        Natives.setLibreCountry(
+            if (isRussia) 4
+            else if (currentCountry == 4) 0
+            else currentCountry
+        )
         Natives.setLibreCurrent(libreCurrent)
         Natives.setLibreIsViewed(libreIsViewed)
         Natives.setSendNumbers(sendNumbers)
+        Natives.setLibreOfficialEnd(stopAtOfficialEnd)
         Libre3NfcSettings.setMode(nfcCommandMode)
     }
 
@@ -167,13 +169,9 @@ fun LibreViewSettingsScreen(navController: NavController) {
     Scaffold(
         contentWindowInsets = WindowInsets(0.dp),
         topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.libreview_settings_title)) },
-                navigationIcon = {
-                    IconButton(onClick = { navController.popBackStack() }) {
-                        Icon(Icons.Filled.ArrowBack, contentDescription = stringResource(R.string.cancel))
-                    }
-                }
+            AppTopBar(
+                title = stringResource(R.string.libreview_settings_title),
+                onNavigateBack = { navController.popBackStack() },
             )
         }
     ) { padding ->
@@ -192,7 +190,7 @@ fun LibreViewSettingsScreen(navController: NavController) {
                 subtitle = stringResource(R.string.libreview_active_desc),
                 checked = isActive,
                 onCheckedChange = { isActive = it },
-                icon = Icons.Default.Cloud
+                icon = Symbols.CloudFilled
             )
             SectionLabel(
                 text = stringResource(R.string.libreview_account_id),
@@ -217,7 +215,7 @@ fun LibreViewSettingsScreen(navController: NavController) {
                         clearManualAccountIdOverride()
                     }
                 },
-                icon = Icons.Default.Key,
+                icon = Symbols.KeyFilled,
                 iconTint = MaterialTheme.colorScheme.secondary,
                 position = CardPosition.SINGLE,
                 enabled = !isBusy
@@ -225,13 +223,13 @@ fun LibreViewSettingsScreen(navController: NavController) {
 
             if (isManualAccountId) {
                 Card(
-                    shape = RoundedCornerShape(24.dp),
+                    shape = RoundedCornerShape(28.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(18.dp),
+                            .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         OutlinedTextField(
@@ -257,7 +255,9 @@ fun LibreViewSettingsScreen(navController: NavController) {
                         OutlinedButton(
                             onClick = { saveManualAccountId() },
                             modifier = Modifier.fillMaxWidth(),
-                            enabled = !isBusy
+                            enabled = !isBusy,
+                            shapes = ButtonDefaults.shapes(),
+                            contentPadding = ButtonDefaults.ContentPadding
                         ) {
                             Text(saveText)
                         }
@@ -288,16 +288,18 @@ fun LibreViewSettingsScreen(navController: NavController) {
                     androidx.compose.ui.text.input.PasswordVisualTransformation()
                 },
                 trailingIcon = {
-                    val image = if (showPassword) Icons.Filled.Visibility else Icons.Filled.VisibilityOff
-                    IconButton(onClick = { showPassword = !showPassword }) {
-                        Icon(
-                            imageVector = image,
-                            contentDescription = if (showPassword) {
-                                stringResource(R.string.hide_password)
-                            } else {
-                                stringResource(R.string.show_password)
-                            }
-                        )
+                    val image = if (showPassword) Symbols.VisibilityFilled else Symbols.VisibilityOffFilled
+                    IconButtonTooltip(if (showPassword) stringResource(R.string.hide_password) else stringResource(R.string.show_password)) {
+                        IconButton(onClick = { showPassword = !showPassword }, shapes = IconButtonDefaults.shapes()) {
+                            Icon(
+                                imageVector = image,
+                                contentDescription = if (showPassword) {
+                                    stringResource(R.string.hide_password)
+                                } else {
+                                    stringResource(R.string.show_password)
+                                }
+                            )
+                        }
                     }
                 }
             )
@@ -330,7 +332,9 @@ fun LibreViewSettingsScreen(navController: NavController) {
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
-                enabled = canSendData
+                enabled = canSendData,
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.ContentPadding
             ) {
                 if (isSendingNow) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -368,7 +372,9 @@ fun LibreViewSettingsScreen(navController: NavController) {
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
-                enabled = canSendData
+                enabled = canSendData,
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.ContentPadding
             ) {
                 if (isResendingData) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -412,13 +418,15 @@ fun LibreViewSettingsScreen(navController: NavController) {
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
-                enabled = hasCredentials && !isBusy
+                enabled = hasCredentials && !isBusy,
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.ContentPadding
             ) {
                 if (isFetchingAccountId) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                     Spacer(modifier = Modifier.size(8.dp))
                 } else {
-                    Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Symbols.KeyFilled, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.size(8.dp))
                 }
                 Text(stringResource(R.string.libreview_get_account_id))
@@ -427,35 +435,49 @@ fun LibreViewSettingsScreen(navController: NavController) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 SettingsSwitchItem(
                     title = stringResource(R.string.libreview_russia),
+                    searchAnchor = SettingsSearchAnchors.forRow(R.string.libreview_russia),
                     checked = isRussia,
                     onCheckedChange = { isRussia = it },
-                    icon = Icons.Default.Public,
+                    icon = Symbols.PublicFilled,
                     iconTint = MaterialTheme.colorScheme.secondary,
                     position = CardPosition.TOP
                 )
                 SettingsSwitchItem(
                     title = stringResource(R.string.libreview_current),
+                    searchAnchor = SettingsSearchAnchors.forRow(R.string.libreview_current),
                     checked = libreCurrent,
                     onCheckedChange = { libreCurrent = it },
-                    icon = Icons.Default.ShowChart,
+                    icon = Symbols.ShowChartFilled,
                     iconTint = MaterialTheme.colorScheme.secondary,
                     position = CardPosition.MIDDLE
                 )
                 SettingsSwitchItem(
                     title = stringResource(R.string.libreview_is_viewed),
+                    searchAnchor = SettingsSearchAnchors.forRow(R.string.libreview_is_viewed),
                     checked = libreIsViewed,
                     onCheckedChange = { libreIsViewed = it },
-                    icon = Icons.Default.Visibility,
+                    icon = Symbols.VisibilityFilled,
                     iconTint = MaterialTheme.colorScheme.secondary,
                     position = CardPosition.MIDDLE
                 )
                 SettingsSwitchItem(
                     title = stringResource(R.string.libreview_send_numbers),
+                    searchAnchor = SettingsSearchAnchors.forRow(R.string.libreview_send_numbers),
                     checked = sendNumbers,
                     onCheckedChange = { sendNumbers = it },
-                    icon = Icons.Default.Insights,
+                    icon = Symbols.InsightsFilled,
                     iconTint = MaterialTheme.colorScheme.secondary,
-                    position = CardPosition.BOTTOM
+                    position = CardPosition.MIDDLE
+                )
+                SettingsSwitchItem(
+                    title = stringResource(R.string.libreview_official_end),
+                    subtitle = stringResource(R.string.libreview_official_end_desc),
+                    checked = stopAtOfficialEnd,
+                    onCheckedChange = { stopAtOfficialEnd = it },
+                    icon = Symbols.EventBusyFilled,
+                    iconTint = MaterialTheme.colorScheme.secondary,
+                    position = CardPosition.BOTTOM,
+                    searchAnchor = SettingsSearchAnchors.LIBREVIEW_OFFICIAL_END
                 )
             }
         }
@@ -468,14 +490,14 @@ private fun LibreViewStatusCard(
     statusText: String
 ) {
     Card(
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(28.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
                 text = if (accountId > 0L) {
@@ -483,9 +505,7 @@ private fun LibreViewStatusCard(
                 } else {
                     stringResource(R.string.libreview_account_missing_desc)
                 },
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold
-            )
+                style = MaterialTheme.typography.titleSmallEmphasized,)
 
             if (accountId > 0L) {
                 Text(

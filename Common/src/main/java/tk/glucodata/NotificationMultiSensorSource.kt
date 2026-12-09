@@ -12,8 +12,9 @@ object NotificationMultiSensorSource {
         @JvmField val colorArgb: Int
     )
 
+    /** Every sensor that could be displayed: the primary, native's, and the connected ones. */
     @JvmStatic
-    fun selectedSensorIds(primarySensorId: String?): List<String> {
+    fun candidateSensorIds(primarySensorId: String?): List<String?> {
         val candidates = ArrayList<String?>()
         candidates.add(primarySensorId)
         runCatching { Natives.activeSensors()?.forEach { candidates.add(it) } }
@@ -22,8 +23,12 @@ object NotificationMultiSensorSource {
                 candidates.add(callback.SerialNumber)
             }
         }
-        return MultiSensorSelection.selectedAvailable(candidates, primarySensorId)
+        return candidates
     }
+
+    @JvmStatic
+    fun selectedSensorIds(primarySensorId: String?): List<String> =
+        MultiSensorSelection.selectedAvailable(candidateSensorIds(primarySensorId), primarySensorId)
 
     /**
      * Resolves every selected peer once per notification/AOD update. The result
@@ -75,15 +80,26 @@ object NotificationMultiSensorSource {
             if (history.size < 2) {
                 null
             } else {
+                val viewMode = peer.snapshot?.viewMode ?: resolveViewMode(peer.sensorId)
                 NotificationChartDrawer.PeerSeries(
                     peer.sensorId,
-                    peer.snapshot?.viewMode ?: resolveViewMode(peer.sensorId),
+                    viewMode,
                     peer.colorArgb,
-                    history
+                    history,
+                    peerHasCalibration(peer.sensorId, viewMode)
                 )
             }
         }
     }
+
+    /**
+     * The peer's calibration state for its own primary lane — the same question the
+     * main sensor's chart asks ([NightscoutCalibration.hasCalibrationForViewMode]),
+     * asked once per peer so its line, forecast and axis cannot disagree.
+     */
+    @JvmStatic
+    fun peerHasCalibration(sensorId: String, viewMode: Int): Boolean =
+        CalibrationAccess.hasActiveCalibration(viewMode == 1 || viewMode == 3, sensorId)
 
     @JvmStatic
     fun resolveViewMode(sensorId: String?): Int =

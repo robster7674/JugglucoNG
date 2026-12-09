@@ -1,6 +1,7 @@
+@file:OptIn(ExperimentalMaterial3ExpressiveApi::class)
+
 package tk.glucodata.ui
 
-import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
@@ -10,6 +11,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
@@ -23,19 +25,22 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.TrendingDown
-import androidx.compose.material.icons.automirrored.rounded.TrendingFlat
-import androidx.compose.material.icons.automirrored.rounded.TrendingUp
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
@@ -50,21 +55,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
-import tk.glucodata.Natives
 import tk.glucodata.R
 import tk.glucodata.logic.TrendEngine
 import tk.glucodata.ui.components.TrendIndicator
@@ -73,20 +75,18 @@ import tk.glucodata.ui.util.rememberAdaptiveWindowMetrics
 
 enum class AlarmSeverity { LOW, HIGH, NEUTRAL }
 
-private const val ALARM_MOTION_ACTIVE_MS = 8_000L
+/**
+ * How long the alarm's motion runs: as long as the window keeps the screen awake
+ * (AlarmActivity's wake hold), then everything holds still so a screen left on the
+ * lockscreen stops redrawing.
+ */
+private const val ALARM_MOTION_ACTIVE_MS = 45_000L
 
 private enum class TrendDirection { UP, DOWN, FLAT, UNKNOWN }
 
 private data class Trend(
     val direction: TrendDirection,
-    val icon: ImageVector?,
-    val label: String,
     val verticalSign: Int
-)
-
-private data class AlarmTypographyChoice(
-    val fontFamily: FontFamily,
-    val fontWeight: FontWeight
 )
 
 @Composable
@@ -100,20 +100,28 @@ fun AlarmScreen(
     timeText: String,
     snoozeMinutes: Int,
     onSnooze: () -> Unit,
-    onDismiss: () -> Unit
+    /** Null on a restricted phone that may only snooze: Snooze becomes the main action. */
+    onDismiss: (() -> Unit)?,
+    /** The past three hours under the value, for alarms about glucose; null draws none. */
+    trace: AlarmTrace? = null
 ) {
     val colorScheme = remember(severity) { severityColorScheme(severity) }
     val trend = remember(trendResult) { resolveTrend(trendResult) }
 
-    MaterialTheme(colorScheme = colorScheme, typography = AppTypography) {
-        val typographyChoice = rememberAlarmTypographyChoice()
+    // Use the app's font families, widths and weights; notification font choices belong
+    // to the notification. Keep the alarm's expressive motion and severity colours.
+    MaterialExpressiveTheme(
+        colorScheme = colorScheme,
+        motionScheme = MotionScheme.expressive(),
+        typography = AppTypography
+    ) {
         PixelAlarmContent(
             primaryGlucose = primaryGlucose,
             alarmLabel = alarmLabel,
             supportingText = supportingText,
             trend = trend,
             trendResult = trendResult,
-            typographyChoice = typographyChoice,
+            trace = trace,
             snoozeMinutes = snoozeMinutes,
             onSnooze = onSnooze,
             onDismiss = onDismiss
@@ -128,10 +136,10 @@ private fun PixelAlarmContent(
     supportingText: String,
     trend: Trend,
     trendResult: TrendEngine.TrendResult,
-    typographyChoice: AlarmTypographyChoice,
+    trace: AlarmTrace?,
     snoozeMinutes: Int,
     onSnooze: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: (() -> Unit)?
 ) {
     BackHandler(enabled = true) {}
 
@@ -180,50 +188,91 @@ private fun PixelAlarmContent(
                 )
             )
     ) {
+        // Snooze and Stop are measured first and keep their size; the title and value share what
+        // is left, and scroll when large text or a short (landscape) window leaves too little.
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(horizontal = 24.dp)
         ) {
-            AnimatedVisibility(
-                visible = visible,
-                enter = fadeIn(animationSpec = tween(240)) +
-                    slideInVertically(animationSpec = tween(320), initialOffsetY = { -it / 5 })
-            ) {
-                AlarmHeader(
-                    alarmLabel = alarmLabel,
-                    supportingText = supportingText,
-                    compact = compact,
-                    fontFamily = typographyChoice.fontFamily,
-                    modifier = Modifier.padding(top = if (compact) 28.dp else 40.dp)
-                )
+            BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                Column(
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        // The spacers' weights share the height that fits on screen.
+                        .heightIn(min = maxHeight)
+                        .statusBarsPadding()
+                        .padding(horizontal = 24.dp)
+                ) {
+                    AnimatedVisibility(
+                        visible = visible,
+                        enter = fadeIn(animationSpec = tween(240)) +
+                            slideInVertically(animationSpec = tween(320), initialOffsetY = { -it / 5 })
+                    ) {
+                        AlarmHeader(
+                            alarmLabel = alarmLabel,
+                            supportingText = supportingText,
+                            compact = compact,
+                            modifier = Modifier.padding(top = if (compact) 28.dp else 40.dp)
+                        )
+                    }
+
+                    // With a trace below it the value sits higher, so the two read as one block.
+                    // The trace is read off the main thread and can land after the screen is
+                    // up, so the value glides there rather than jumping.
+                    val aboveHero by animateFloatAsState(
+                        targetValue = when {
+                            trace != null -> if (compact) 0.36f else 0.44f
+                            compact -> 0.58f
+                            else -> 0.68f
+                        },
+                        animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec<Float>(),
+                        label = "alarm-hero-lift"
+                    )
+                    Spacer(modifier = Modifier.weight(aboveHero))
+
+                    AnimatedVisibility(
+                        visible = visible,
+                        enter = fadeIn(animationSpec = tween(320, delayMillis = 60)) +
+                            slideInVertically(animationSpec = tween(420, delayMillis = 60), initialOffsetY = { -trend.verticalSign * it / 4 })
+                    ) {
+                        HeroBlock(
+                            primaryGlucose = primaryGlucose,
+                            trend = trend,
+                            trendResult = trendResult,
+                            compact = compact,
+                            motionActive = motionActive,
+                            arrowScale = arrowScale,
+                            modifier = Modifier.offset { IntOffset(0, heroOffsetY.roundToInt()) }
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = trace != null,
+                        // No clip: the line reaches past the column's sides and the ripples past its height.
+                        enter = expandVertically(animationSpec = MaterialTheme.motionScheme.defaultSpatialSpec(), clip = false) +
+                            fadeIn(animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec())
+                    ) {
+                        val shown = trace ?: return@AnimatedVisibility
+                        AlarmTraceLine(
+                            trace = shown,
+                            motionActive = motionActive,
+                            modifier = Modifier
+                                .padding(top = 8.dp)
+                                // Edge to edge: out through the column's 24dp sides.
+                                .bleedHorizontally(24.dp)
+                                .fillMaxWidth()
+                                .height(if (compact) 112.dp else 144.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.weight(if (compact) 0.9f else 1.08f))
+                }
             }
 
-            Spacer(modifier = Modifier.weight(if (compact) 0.58f else 0.68f))
-
             AnimatedVisibility(
                 visible = visible,
-                enter = fadeIn(animationSpec = tween(320, delayMillis = 60)) +
-                    slideInVertically(animationSpec = tween(420, delayMillis = 60), initialOffsetY = { -trend.verticalSign * it / 4 })
-            ) {
-                HeroBlock(
-                    primaryGlucose = primaryGlucose,
-                    trend = trend,
-                    trendResult = trendResult,
-                    compact = compact,
-                    typographyChoice = typographyChoice,
-                    motionActive = motionActive,
-                    arrowScale = arrowScale,
-                    modifier = Modifier.offset { IntOffset(0, heroOffsetY.roundToInt()) }
-                )
-            }
-
-            Spacer(modifier = Modifier.weight(if (compact) 0.9f else 1.08f))
-
-            AnimatedVisibility(
-                visible = visible,
+                modifier = Modifier.padding(horizontal = 24.dp),
                 enter = fadeIn(animationSpec = tween(360, delayMillis = 150)) +
                     slideInVertically(animationSpec = tween(400, delayMillis = 150), initialOffsetY = { it / 3 })
             ) {
@@ -244,7 +293,6 @@ private fun AlarmHeader(
     alarmLabel: String,
     supportingText: String,
     compact: Boolean,
-    fontFamily: FontFamily,
     modifier: Modifier = Modifier
 ) {
     val normalizedLabel = remember(alarmLabel) { alarmLabel.trim().replace(Regex("\\s+"), " ") }
@@ -264,10 +312,8 @@ private fun AlarmHeader(
             Text(
                 text = displayLabel,
                 style = MaterialTheme.typography.headlineLarge.copy(
-                    fontFamily = fontFamily,
                     fontSize = titleFontSize,
                     lineHeight = titleLineHeight,
-                    fontWeight = FontWeight.W100,
                     letterSpacing = 0.sp
                 ),
                 color = MaterialTheme.colorScheme.onSurface,
@@ -280,8 +326,6 @@ private fun AlarmHeader(
                 Text(
                     text = supportingText,
                     style = MaterialTheme.typography.titleMedium.copy(
-                        fontFamily = fontFamily,
-                        fontWeight = FontWeight.W300,
                         letterSpacing = 0.sp
                     ),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -299,7 +343,6 @@ private fun HeroBlock(
     trend: Trend,
     trendResult: TrendEngine.TrendResult,
     compact: Boolean,
-    typographyChoice: AlarmTypographyChoice,
     motionActive: Boolean,
     arrowScale: Float,
     modifier: Modifier = Modifier
@@ -319,15 +362,14 @@ private fun HeroBlock(
     } else {
         0f
     }
-    val arrowOffsetX = when (trend.direction) {
-        TrendDirection.FLAT -> motionPhase * if (compact) 6f else 8f
-        TrendDirection.UNKNOWN -> 0f
-        else -> 0f
+    // The arrow moves along the way it points: a 45-degree arrow bobbing straight up and down
+    // (or a flat one sliding sideways while tilted) contradicts its own direction.
+    val arrowAngle = remember(trendResult.velocity) {
+        Math.toRadians(tk.glucodata.TrendArrowAngle.rotationDegrees(trendResult.velocity).toDouble())
     }
-    val arrowOffsetY = when (trend.direction) {
-        TrendDirection.UP, TrendDirection.DOWN -> motionPhase * trend.verticalSign * (if (compact) 7f else 9f)
-        else -> 0f
-    }
+    val bob = if (trend.direction == TrendDirection.UNKNOWN) 0f else motionPhase * if (compact) 7f else 9f
+    val arrowOffsetX = bob * kotlin.math.cos(arrowAngle).toFloat()
+    val arrowOffsetY = bob * kotlin.math.sin(arrowAngle).toFloat()
 
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -346,8 +388,6 @@ private fun HeroBlock(
                 }
             }
             val baseStyle = MaterialTheme.typography.displayLarge.copy(
-                fontFamily = typographyChoice.fontFamily,
-                fontWeight = typographyChoice.fontWeight,
                 letterSpacing = 0.sp,
                 fontFeatureSettings = "tnum"
             )
@@ -400,12 +440,12 @@ private fun ActionDock(
     compact: Boolean,
     snoozeMinutes: Int,
     onSnooze: () -> Unit,
-    onDismiss: () -> Unit,
+    onDismiss: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = androidx.compose.foundation.shape.RoundedCornerShape(36.dp),
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(32.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHighest,
         tonalElevation = 6.dp
     ) {
@@ -413,74 +453,57 @@ private fun ActionDock(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Snooze is full width, like Stop. As a small right-aligned chip it read as the
-            // minor option next to a large primary button, so a half-awake tap landed on
-            // Stop — which suppresses the episode until glucose recovers, not for a set
-            // time. Naming the duration here makes the difference between the two explicit.
-            FilledTonalButton(
-                onClick = onSnooze,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(if (compact) 68.dp else 74.dp),
-                shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
-                contentPadding = PaddingValues(horizontal = 24.dp),
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            ) {
-                Text(
-                    text = stringResource(R.string.snooze) + " " +
-                        stringResource(R.string.minutes_short_format, snoozeMinutes),
-                    style = MaterialTheme.typography.titleLarge.copy(
-                        fontWeight = FontWeight.Medium
+            if (onDismiss != null) {
+                // GlucoDroid: Snooze is full width, like Stop. As a small right-aligned chip it
+                // read as the minor option next to a large primary button, so a half-awake tap
+                // landed on Stop — which suppresses the episode until glucose recovers, not for
+                // a set time. Naming the duration here makes the difference explicit.
+                FilledTonalButton(
+                    onClick = onSnooze,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = if (compact) 68.dp else 74.dp),
+                    shapes = ButtonDefaults.shapes(shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp)),
+                    contentPadding = PaddingValues(horizontal = 24.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                )
+                ) {
+                    Text(
+                        text = stringResource(R.string.snooze) + " " +
+                            stringResource(R.string.minutes_short_format, snoozeMinutes),
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            fontWeight = FontWeight.Medium
+                        )
+                    )
+                }
             }
 
+            // The one large button stops the alarm; where stopping is not allowed it
+            // snoozes, with the same weight, so the alarm is still answered in one tap.
             Button(
-                onClick = onDismiss,
+                onClick = onDismiss ?: onSnooze,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(if (compact) 82.dp else 90.dp),
-                shape = androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+                    .heightIn(min = if (compact) 82.dp else 90.dp),
+                shapes = ButtonDefaults.shapes(shape = androidx.compose.foundation.shape.RoundedCornerShape(28.dp)),
+                contentPadding = ButtonDefaults.ContentPadding,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary
                 )
             ) {
                 Text(
-                    text = stringResource(R.string.stop),
+                    text = stringResource(if (onDismiss != null) R.string.stop else R.string.snooze),
                     style = MaterialTheme.typography.headlineSmall.copy(
-                        fontWeight = FontWeight.Medium,
                         letterSpacing = (-0.1).sp
                     )
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun rememberAlarmTypographyChoice(): AlarmTypographyChoice {
-    val context = LocalContext.current
-    val prefs = remember(context) {
-        context.getSharedPreferences("tk.glucodata_preferences", Context.MODE_PRIVATE)
-    }
-    val fontFamilyPref = prefs.getInt("notification_font_family", 0)
-    val fontWeightPref = prefs.getInt("notification_font_weight", 400).coerceIn(300, 500)
-    val fontFamily = if (fontFamilyPref == 1) {
-        FontFamily.SansSerif
-    } else {
-        AppTypography.displayLarge.fontFamily ?: FontFamily.SansSerif
-    }
-    return remember(fontFamily, fontWeightPref) {
-        AlarmTypographyChoice(
-            fontFamily = fontFamily,
-            fontWeight = FontWeight(fontWeightPref)
-        )
     }
 }
 
@@ -547,22 +570,21 @@ private fun severityColorScheme(severity: AlarmSeverity) = when (severity) {
 private fun resolveTrend(trendResult: TrendEngine.TrendResult): Trend {
     val velocity = trendResult.velocity
     if (!velocity.isFinite() || trendResult.state == TrendEngine.TrendState.Unknown) {
-        return Trend(TrendDirection.UNKNOWN, null, "", 0)
+        return Trend(TrendDirection.UNKNOWN, 0)
     }
 
-    val label = Natives.getxDripTrendName(velocity)
     return when (trendResult.state) {
         TrendEngine.TrendState.DoubleUp,
         TrendEngine.TrendState.SingleUp,
-        TrendEngine.TrendState.FortyFiveUp -> Trend(TrendDirection.UP, Icons.AutoMirrored.Rounded.TrendingUp, label, -1)
+        TrendEngine.TrendState.FortyFiveUp -> Trend(TrendDirection.UP, -1)
 
-        TrendEngine.TrendState.Flat -> Trend(TrendDirection.FLAT, Icons.AutoMirrored.Rounded.TrendingFlat, label, 0)
+        TrendEngine.TrendState.Flat -> Trend(TrendDirection.FLAT, 0)
 
         TrendEngine.TrendState.FortyFiveDown,
         TrendEngine.TrendState.SingleDown,
-        TrendEngine.TrendState.DoubleDown -> Trend(TrendDirection.DOWN, Icons.AutoMirrored.Rounded.TrendingDown, label, 1)
+        TrendEngine.TrendState.DoubleDown -> Trend(TrendDirection.DOWN, 1)
 
-        TrendEngine.TrendState.Unknown -> Trend(TrendDirection.UNKNOWN, null, "", 0)
+        TrendEngine.TrendState.Unknown -> Trend(TrendDirection.UNKNOWN, 0)
     }
 }
 
@@ -587,10 +609,10 @@ private fun adaptiveAlarmTitleSize(
     availableWidth: Dp
 ) = (
     when {
-        availableWidth < 280.dp -> 52
-        availableWidth < 320.dp -> 58
-        availableWidth < 360.dp -> 64
-        else -> 70
+        availableWidth < 280.dp -> 58
+        availableWidth < 320.dp -> 64
+        availableWidth < 360.dp -> 72
+        else -> 80
     } -
         (if (compact) 4 else 0) -
         when ((words.maxOfOrNull { it.length } ?: 0)) {
@@ -605,4 +627,17 @@ private fun adaptiveAlarmTitleSize(
             words.size >= 2 -> 3
             else -> 0
         }
-    ).coerceAtLeast(40).sp
+    ).coerceAtLeast(44).sp
+
+/** Lays the content out [side] wider on each end than its slot, reaching through the parent's padding. */
+private fun Modifier.bleedHorizontally(side: Dp) = layout { measurable, constraints ->
+    val sidePx = side.roundToPx()
+    val wide = constraints.copy(
+        minWidth = constraints.minWidth + sidePx * 2,
+        maxWidth = if (constraints.hasBoundedWidth) constraints.maxWidth + sidePx * 2 else constraints.maxWidth
+    )
+    val placeable = measurable.measure(wide)
+    layout(placeable.width - sidePx * 2, placeable.height) {
+        placeable.place(-sidePx, 0)
+    }
+}

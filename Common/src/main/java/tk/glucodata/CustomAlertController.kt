@@ -11,9 +11,10 @@ import android.content.Context
  * minification: see [CustomAlertAccess].
  */
 interface CustomAlertController {
+    /** [reading] says whether the value was already calibrated; see [LiveReadingLanes]. */
     fun checkAndTrigger(
         context: Context,
-        glucose: Float,
+        reading: LiveReadingLanes,
         rate: Float,
         timestampMillis: Long,
         sensorId: String?,
@@ -24,4 +25,6 @@ interface CustomAlertController {
 
     /** Silence [alertId] for [snoozeMinutes], after which it may fire again on its own. */
     fun snoozeAlert(alertId: String, snoozeMinutes: Int)
+
+    fun ignoreAlert(alertId: String)
 }

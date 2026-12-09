@@ -12,10 +12,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -29,41 +28,36 @@ import androidx.wear.compose.material3.Text
 import androidx.wear.compose.material3.TimeText
 import java.util.Date
 import java.util.Locale
-import kotlinx.coroutines.launch
-import tk.glucodata.Applic
 import tk.glucodata.GlucosePoint
-import tk.glucodata.GlucoseRangeColors
-import tk.glucodata.Natives
-import tk.glucodata.NotificationHistorySource
 import tk.glucodata.R
-import tk.glucodata.UiRefreshBus
-
-private fun recentReadings(isMmol: Boolean): List<GlucosePoint> = runCatching {
-    NotificationHistorySource.getDisplayHistory(System.currentTimeMillis() - 24 * 3_600_000L, isMmol, null)
-        .asReversed().take(48)
-}.getOrDefault(emptyList())
 
 internal fun formatWearGlucose(value: Float, isMmol: Boolean): String =
     if (isMmol) String.format(Locale.getDefault(), "%.1f", value) else String.format(Locale.getDefault(), "%.0f", value)
 
-internal fun rangeColor(value: Float, isMmol: Boolean): Color {
-    val fallback = tk.glucodata.ui.WearColorPrefs.inRangeColor()
-    return Color(runCatching {
-        GlucoseRangeColors.colorForValue(
-            value, Natives.targetlow(), Natives.targethigh(), Natives.alarmverylow(),
-            Natives.alarmveryhigh(), fallback, true, isMmol,
-        )
-    }.getOrDefault(fallback))
-}
+/** Band colour for chart traces, following the palette the phone mirrors over. */
+internal fun rangeColor(value: Float, isMmol: Boolean, neutral: Color): Color =
+    tk.glucodata.ui.WearGlucoseColors.bandColor(value, isMmol, neutral)
 
 @Composable
 fun RecentReadingsScreen(onCalibrateReading: ((GlucosePoint) -> Unit)? = null) {
-    val isMmol = remember { runCatching { Applic.unit == 1 }.getOrDefault(false) }
-    var readings by remember { mutableStateOf(recentReadings(isMmol)) }
+    val storeSnapshot by tk.glucodata.ui.WearGlucoseStore.snapshot.collectAsState()
+    val isMmol = storeSnapshot.isMmol
+    val readings = remember(storeSnapshot) { tk.glucodata.ui.WearGlucoseStore.recent(48, 24 * 3_600_000L) }
+    val viewMode = storeSnapshot.viewMode
+    val rowPeers = remember(storeSnapshot, readings) {
+        readingPeers(readings, storeSnapshot.peers, isMmol)
+    }
+    val primaryIdentity = remember(storeSnapshot.sensorId, storeSnapshot.peers) {
+        if (storeSnapshot.peers.isEmpty()) null
+        else tk.glucodata.ui.WearSensorSelection.colorOf(storeSnapshot.sensorId)
+    }
     val context = LocalContext.current
     val formatter = remember(context) { DateFormat.getTimeFormat(context) }
     LaunchedEffect(Unit) {
-        launch { UiRefreshBus.revision.collect { readings = recentReadings(isMmol) } }
+        tk.glucodata.ui.WearGlucoseStore.start()
+    }
+    val velocities = remember(storeSnapshot, readings, isMmol) {
+        rowVelocities(storeSnapshot.readings, readings, storeSnapshot.isRawMode, isMmol)
     }
     ScreenScaffold(timeText = { TimeText() }) {
         ScalingLazyColumn(contentPadding = PaddingValues(top = 32.dp, bottom = 28.dp, start = 20.dp, end = 20.dp)) {
@@ -71,18 +65,17 @@ fun RecentReadingsScreen(onCalibrateReading: ((GlucosePoint) -> Unit)? = null) {
                 item { Text(stringResource(R.string.nodata), color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
             items(readings, key = { it.timestamp }) { point ->
-                val color = rangeColor(point.value, isMmol)
                 val action = remember(point.timestamp) { ReadingActions.resolve(point.timestamp) }
                 Row(
                     Modifier.fillMaxWidth()
                         .clip(RoundedCornerShape(20.dp))
-                        .background(color.copy(alpha = 0.14f))
+                        .background(MaterialTheme.colorScheme.surfaceContainer)
                         .then(
                             onCalibrateReading?.let { calibrate ->
                                 Modifier.clickable { calibrate(point) }
                             } ?: Modifier,
                         )
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
@@ -101,7 +94,10 @@ fun RecentReadingsScreen(onCalibrateReading: ((GlucosePoint) -> Unit)? = null) {
                             )
                         }
                     }
-                    Text(formatWearGlucose(point.value, isMmol), style = MaterialTheme.typography.titleLarge, color = color)
+                    ReadingValues(
+                        point, viewMode, isMmol, velocities[point.timestamp] ?: 0f,
+                        rowPeers[point.timestamp].orEmpty(), primaryIdentity,
+                    )
                 }
             }
         }

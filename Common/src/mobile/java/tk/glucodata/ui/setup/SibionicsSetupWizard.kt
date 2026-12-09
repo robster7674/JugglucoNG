@@ -1,5 +1,7 @@
 package tk.glucodata.ui.setup
 
+import tk.glucodata.ui.components.SensorWizardHero
+import tk.glucodata.ui.components.rememberSensorHeroCompact
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.animateColorAsState
@@ -14,15 +16,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.Bluetooth
-import androidx.compose.material.icons.filled.BluetoothSearching
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.QrCodeScanner
-import androidx.compose.material.icons.filled.Image
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.*
+import tk.glucodata.ui.components.AppTopBar
 import tk.glucodata.ui.components.StyledSwitch
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -33,11 +28,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import tk.glucodata.R
+import tk.glucodata.ui.components.SensorType
 import tk.glucodata.Natives
 import tk.glucodata.ui.util.BleDeviceScanner
 
@@ -55,6 +50,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tk.glucodata.drivers.sibionics.SibionicsConstants
 import tk.glucodata.drivers.sibionics.SibionicsRegistry
+import tk.glucodata.ui.symbols.Symbols
 
 enum class SibionicsType(val displayNameRes: Int, val subtype: Int, val setupVisible: Boolean = true) {
     EU(R.string.eusibionics, 0),
@@ -66,6 +62,19 @@ enum class SibionicsType(val displayNameRes: Int, val subtype: Int, val setupVis
 
 private fun SibionicsType.toManagedVariant(): SibionicsConstants.Variant =
     SibionicsConstants.Variant.fromLegacySubtype(subtype)
+
+/**
+ * Sibionics 2 split labels carry the probe identifier in AI (21) (e.g. EU2VCZUQPSHD5Q), not the
+ * printed P... serial, so the generation cannot be read off the code. For that type any
+ * structurally valid Sibionics label is accepted and the user's type choice stands; BLE discovery
+ * still only offers Sibionics 2 transmitters. The other types keep the generation check.
+ */
+internal fun SibionicsType.acceptsSetupQr(raw: String?): Boolean =
+    if (this == SibionicsType.SIBIONICS2) {
+        SibionicsRegistry.isSupportedQrPayload(raw)
+    } else {
+        SibionicsRegistry.isSupportedQrPayload(raw, toManagedVariant())
+    }
 
 internal fun SibionicsType.acceptsBleSetupDevice(name: String?): Boolean =
     when (this) {
@@ -225,13 +234,15 @@ fun ManualSensorEntryDialog(
         confirmButton = {
             TextButton(
                 onClick = { onConfirm(batch + serial) },
-                enabled = batchValid && serialValid
+                enabled = batchValid && serialValid,
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.TextButtonContentPadding
             ) {
                 Text(stringResource(R.string.confirm))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
                 Text(stringResource(R.string.cancel))
             }
         }
@@ -265,6 +276,7 @@ fun ManualTransmitterEntryDialog(
                     value = code,
                     onValueChange = { code = it.uppercase().filter { c -> c.isLetterOrDigit() } },
                     label = { Text(stringResource(R.string.transmitter_id_label)) },
+                    // ui-guardrails: allow text_literal - an example transmitter ID
                     placeholder = { Text("TW6CCWHS9L7D", color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)) },
                     supportingText = { Text(stringResource(R.string.transmitter_id_supporting)) },
                     singleLine = true,
@@ -276,13 +288,15 @@ fun ManualTransmitterEntryDialog(
         confirmButton = {
             TextButton(
                 onClick = { onConfirm(code) },
-                enabled = isValid
+                enabled = isValid,
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.TextButtonContentPadding
             ) {
                 Text(stringResource(R.string.confirm))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
                 Text(stringResource(R.string.cancel))
             }
         }
@@ -427,15 +441,11 @@ fun SibionicsSetupWizard(
     Scaffold(
         modifier = scaffoldModifier,
         topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.sibionics_setup_title)) },
-                windowInsets = TopAppBarDefaults.windowInsets, // Ensure status bar padding
-                navigationIcon = {
-                    IconButton(onClick = handleBack) {
-                        Icon(Icons.Default.ArrowBack, contentDescription = stringResource(R.string.cancel))
-                    }
-                },
-                scrollBehavior = scrollBehavior
+            AppTopBar(
+                title = stringResource(R.string.sibionics_setup_title),
+                onNavigateBack = handleBack,
+                navigationContentDescription = stringResource(R.string.cancel),
+                scrollBehavior = scrollBehavior,
             )
         }
     ) { padding ->
@@ -465,9 +475,6 @@ fun SibionicsSetupWizard(
                     onNext = {
                         currentStep = SibionicsSetupStep.SCAN_SENSOR
                     },
-                    onBack = {
-                        onDismiss()
-                    }
                 )
 
                 SibionicsSetupStep.SCAN_SENSOR -> ScanSensorStep(
@@ -535,7 +542,7 @@ fun ScanSensorStep(
 ) {
     val contentPadding = if (compact) 12.dp else 16.dp
     val sectionGap = if (compact) 8.dp else 12.dp
-    val buttonHeight = if (compact) 46.dp else 48.dp
+    val buttonHeight = 48.dp
     var showManualEntry by remember { mutableStateOf(false) }
     var handledScan by remember { mutableStateOf(false) }
     var scanRejection by remember { mutableStateOf<String?>(null) }
@@ -555,7 +562,7 @@ fun ScanSensorStep(
     val sibionics2Label = stringResource(SibionicsType.SIBIONICS2.displayNameRes)
     val selectedTypeLabel = stringResource(selectedType.displayNameRes)
     val submitManagedQr: (String) -> Boolean = { raw ->
-        if (SibionicsRegistry.isSupportedQrPayload(raw, selectedType.toManagedVariant())) {
+        if (selectedType.acceptsSetupQr(raw)) {
             scanRejection = null
             onManagedEntry(raw, selectedBleDevice)
             true
@@ -683,12 +690,12 @@ fun ScanSensorStep(
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 },
-                modifier = Modifier.padding(top = if (compact) 10.dp else 12.dp, bottom = if (compact) 16.dp else 20.dp)
+                modifier = Modifier.padding(top = if (compact) 8.dp else 12.dp, bottom = if (compact) 16.dp else 20.dp)
             )
 
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp),
+                verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 8.dp),
             ) {
                 OutlinedButton(
                     onClick = {
@@ -698,7 +705,9 @@ fun ScanSensorStep(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(buttonHeight)
+                        .heightIn(min = buttonHeight),
+                    shapes = ButtonDefaults.shapes(),
+                    contentPadding = ButtonDefaults.ContentPadding
                 ) {
                     if (bleProbeScanning) {
                         CircularProgressIndicator(
@@ -708,7 +717,7 @@ fun ScanSensorStep(
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.scanning_devices))
                     } else {
-                        Icon(Icons.Default.BluetoothSearching, contentDescription = null)
+                        Icon(Symbols.BluetoothSearchingFilled, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.search_bluetooth))
                     }
@@ -731,11 +740,11 @@ fun ScanSensorStep(
                         supportingContent = {
                             Text(text = "${item.address} • RSSI ${item.rssi}", maxLines = 1)
                         },
-                        leadingContent = { Icon(Icons.Default.Bluetooth, contentDescription = null) },
+                        leadingContent = { Icon(Symbols.BluetoothFilled, contentDescription = null) },
                         trailingContent = {
                             if (selected) {
                                 Icon(
-                                    imageVector = Icons.Default.Check,
+                                    imageVector = Symbols.CheckFilled,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.primary,
                                 )
@@ -750,7 +759,7 @@ fun ScanSensorStep(
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(if (compact) 14.dp else 16.dp))
+                            .clip(RoundedCornerShape(if (compact) 12.dp else 16.dp))
                             .clickable {
                                 selectedBleAddress = if (selected) null else item.address
                             },
@@ -762,9 +771,11 @@ fun ScanSensorStep(
                         onClick = { onBleDeviceEntry(selectedBleDevice) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(buttonHeight),
+                            .heightIn(min = buttonHeight),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding,
                     ) {
-                        Icon(Icons.Default.Bluetooth, contentDescription = null)
+                        Icon(Symbols.BluetoothFilled, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
                         Text(
                             text = "${stringResource(R.string.use_bluetooth)} · ${selectedBleDevice.name}",
@@ -785,9 +796,11 @@ fun ScanSensorStep(
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                     ) 
                 },
-                modifier = Modifier.fillMaxWidth().height(buttonHeight)
+                modifier = Modifier.fillMaxWidth().heightIn(min = buttonHeight),
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.ContentPadding
             ) {
-                Icon(Icons.Default.Image, contentDescription = null)
+                Icon(Symbols.ImageFilled, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.select_gallery_button))
             }
@@ -796,7 +809,9 @@ fun ScanSensorStep(
 
             TextButton(
                 onClick = { showManualEntry = true },
-                        modifier = Modifier.fillMaxWidth().height(buttonHeight)
+                        modifier = Modifier.fillMaxWidth().heightIn(min = buttonHeight),
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.TextButtonContentPadding
 
             ) {
                 Text(stringResource(R.string.enter_code_manually))
@@ -814,31 +829,27 @@ fun SelectTypeStep(
     onNavigateToReadiness: () -> Unit,
     onTypeSelected: (SibionicsType) -> Unit,
     onNext: () -> Unit,
-    onBack: () -> Unit
 ) {
     val horizontalPadding = if (compact) 16.dp else 24.dp
-    val verticalPadding = if (compact) 12.dp else 16.dp
+    // The container's own padding, so Continue keeps a full 16 dp off the navigation bar.
+    val verticalPadding = 16.dp
     val listGap = if (compact) 12.dp else 16.dp
     val cardPadding = if (compact) 16.dp else 20.dp
-    val buttonHeight = if (compact) 46.dp else 48.dp
+    val buttonHeight = 48.dp
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = horizontalPadding, vertical = verticalPadding)
     ) {
-        Spacer(modifier = Modifier.height(if (compact) 12.dp else 18.dp))
-        Text(
-            text = stringResource(R.string.select_sibionics_type),
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.SemiBold,
+        Spacer(modifier = Modifier.height(if (compact) 12.dp else 16.dp))
+        SensorWizardHero(
+            SensorType.SIBIONICS,
+            title = stringResource(R.string.select_sibionics_type),
+            compact = rememberSensorHeroCompact(sharesScreen = true),
+            // The model picked below comes to the front of the pair.
+            pairLead = selectedType == SibionicsType.SIBIONICS2,
         )
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = stringResource(R.string.choose_sibionics_variant),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(modifier = Modifier.height(if (compact) 10.dp else 12.dp))
+        Spacer(modifier = Modifier.height(if (compact) 8.dp else 12.dp))
         tk.glucodata.ui.CgmReadinessSetupBanner(onOpenReadiness = onNavigateToReadiness)
         Spacer(modifier = Modifier.height(if (compact) 12.dp else 16.dp))
 
@@ -879,7 +890,7 @@ fun SelectTypeStep(
                         animationSpec = androidx.compose.animation.core.tween(180),
                         label = "checkAlpha"
                     )
-                    val cardShape = RoundedCornerShape(if (compact) 18.dp else 20.dp)
+                    val cardShape = RoundedCornerShape(if (compact) 16.dp else 20.dp)
                 
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
@@ -897,8 +908,7 @@ fun SelectTypeStep(
                         ) {
                             Text(
                                 text = stringResource(type.displayNameRes),
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                style = if (isSelected) MaterialTheme.typography.titleMediumEmphasized else MaterialTheme.typography.titleMedium,
                                 color = if (isSelected)
                                     MaterialTheme.colorScheme.onPrimaryContainer
                                 else
@@ -911,7 +921,7 @@ fun SelectTypeStep(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Check,
+                                    imageVector = Symbols.CheckFilled,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.primary.copy(alpha = checkAlpha),
                                     modifier = Modifier.size(if (compact) 20.dp else 24.dp)
@@ -931,24 +941,14 @@ fun SelectTypeStep(
             onClick = onNext,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(buttonHeight),
-            shape = MaterialTheme.shapes.large
+                .heightIn(min = buttonHeight),
+            shapes = ButtonDefaults.shapes(),
+            contentPadding = ButtonDefaults.ContentPadding,
         ) {
             Text(
                 text = stringResource(R.string.continue_action),
                 style = MaterialTheme.typography.labelLarge
             )
-        }
-        
-        Spacer(modifier = Modifier.height(if (compact) 8.dp else 12.dp))
-        
-        // Secondary cancel action
-        TextButton(
-            onClick = onBack,
-            modifier = Modifier.fillMaxWidth().height(buttonHeight),
-
-            ) {
-            Text(stringResource(R.string.cancel))
         }
     }
 }
@@ -967,7 +967,7 @@ fun ScanTransmitterStep(
     var foundDevices by remember { mutableStateOf(setOf<String>()) }
     var showManualEntry by remember { mutableStateOf(false) }
     val contentPadding = if (compact) 12.dp else 16.dp
-    val buttonHeight = if (compact) 46.dp else 48.dp
+    val buttonHeight = 48.dp
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
@@ -1032,12 +1032,14 @@ fun ScanTransmitterStep(
                 style = MaterialTheme.typography.bodyMedium,
                  textAlign = TextAlign.Center,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(bottom = if (compact) 14.dp else 18.dp)
+                modifier = Modifier.padding(bottom = if (compact) 12.dp else 16.dp)
             )
 
             OutlinedButton(
                 onClick = { isScanning = !isScanning },
-                modifier = Modifier.fillMaxWidth().height(buttonHeight)
+                modifier = Modifier.fillMaxWidth().heightIn(min = buttonHeight),
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.ContentPadding
             ) {
                 if (isScanning) {
                     CircularProgressIndicator(
@@ -1048,7 +1050,7 @@ fun ScanTransmitterStep(
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.scanning_devices))
                 } else {
-                    Icon(Icons.Default.BluetoothSearching, contentDescription = null)
+                    Icon(Symbols.BluetoothSearchingFilled, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.search_bluetooth))
                 }
@@ -1069,7 +1071,7 @@ fun ScanTransmitterStep(
             items(foundDevices.toList()) { device ->
                 ListItem(
                     headlineContent = { Text(device) },
-                    leadingContent = { Icon(Icons.Default.Bluetooth, null) },
+                    leadingContent = { Icon(Symbols.BluetoothFilled, null) },
                     modifier = Modifier
                         .clickable { onDeviceFound(device) }
                         .clip(RoundedCornerShape(8.dp))
@@ -1132,14 +1134,16 @@ fun ScanTransmitterStep(
     
             Button(
                 onClick = onScanClick,
-                modifier = Modifier.fillMaxWidth().height(buttonHeight)
+                modifier = Modifier.fillMaxWidth().heightIn(min = buttonHeight),
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.ContentPadding
             ) {
-                Icon(Icons.Default.QrCodeScanner, contentDescription = null)
+                Icon(Symbols.QrCodeScannerFilled, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.scan_transmitter_button))
             }
             
-            Spacer(Modifier.height(if (compact) 6.dp else 8.dp))
+            Spacer(Modifier.height(if (compact) 8.dp else 8.dp))
 
             // Add Gallery Button (Transmitter)
             OutlinedButton(
@@ -1148,18 +1152,22 @@ fun ScanTransmitterStep(
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                     ) 
                 },
-                modifier = Modifier.fillMaxWidth().height(buttonHeight)
+                modifier = Modifier.fillMaxWidth().heightIn(min = buttonHeight),
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.ContentPadding
             ) {
-                Icon(Icons.Default.Image, contentDescription = null)
+                Icon(Symbols.ImageFilled, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.select_gallery_button))
             }
 
-            Spacer(Modifier.height(if (compact) 6.dp else 8.dp))
+            Spacer(Modifier.height(if (compact) 8.dp else 8.dp))
             
             TextButton(
                 onClick = { showManualEntry = true },
-                modifier = Modifier.fillMaxWidth().height(buttonHeight)
+                modifier = Modifier.fillMaxWidth().heightIn(min = buttonHeight),
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.TextButtonContentPadding
             ) {
                  Text(stringResource(R.string.enter_code_manually))
             }
@@ -1176,6 +1184,7 @@ fun ConnectingStep(
 ) {
     SensorSetupConnectingScreen(
         ui = ui,
+        sensor = SensorType.SIBIONICS,
         sensorLabel = sensorLabel
     )
 }

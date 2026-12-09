@@ -5,6 +5,7 @@ import android.net.Uri
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import tk.glucodata.GlucoseReadingSource
 import tk.glucodata.ui.GlucosePoint
 import tk.glucodata.ui.util.GlucoseFormatter
 import java.io.BufferedReader
@@ -102,10 +103,11 @@ object HistoryExporter {
                         writer.write(
                             "Timestamp,Date,Value,RawValue,CalibratedValue,Unit,SensorSerial,RecordType," +
                                 "JournalId,JournalType,JournalTitle,JournalNote,JournalAmount,JournalGlucoseMgDl," +
-                                "JournalDurationMinutes,JournalIntensity,JournalInsulinPresetId,JournalSource," +
+                                "JournalDurationMinutes,JournalIntensity,JournalInsulinPresetId,JournalSource,JournalOriginSource," +
                                 "JournalSourceRecordId,JournalCreatedAt,JournalUpdatedAt," +
                                 "PresetId,PresetName,PresetOnsetMinutes,PresetDurationMinutes,PresetAccentColor," +
-                                "PresetCurveJson,PresetBuiltIn,PresetArchived,PresetCountsTowardIob,PresetSortOrder\n"
+                                "PresetCurveJson,PresetBuiltIn,PresetArchived,PresetCountsTowardIob," +
+                                "PresetUseForCalculation,PresetSortOrder\n"
                         )
 
                         // Data
@@ -120,7 +122,9 @@ object HistoryExporter {
                                 rawDisplayValue = point.rawValue,
                                 timestamp = point.timestamp,
                                 sensorId = point.sensorSerial,
-                                viewMode = viewModeOf(point.sensorSerial)
+                                viewMode = viewModeOf(point.sensorSerial),
+                                sealedDisplayValue = point.sealedDisplayValue,
+                                sealedDisplayViewMode = point.sealedDisplayViewMode
                             )
                             val calibratedStr = calibrated
                                 ?.let { tk.glucodata.ui.util.GlucoseFormatter.formatCsv(it, unit) }
@@ -150,6 +154,7 @@ object HistoryExporter {
                                     entry.intensity.orEmpty(),
                                     entry.insulinPresetId ?: "",
                                     entry.source,
+                                    entry.originSource.orEmpty(),
                                     entry.sourceRecordId.orEmpty(),
                                     entry.createdAt,
                                     entry.updatedAt
@@ -189,6 +194,7 @@ object HistoryExporter {
                                     preset.isBuiltIn,
                                     preset.isArchived,
                                     preset.countsTowardIob,
+                                    preset.useForCalculation,
                                     preset.sortOrder
                                 ).joinToString(",") { csvCell(it) } + "\n"
                             )
@@ -287,7 +293,9 @@ object HistoryExporter {
                 rawDisplayValue = point.rawValue,
                 timestamp = point.timestamp,
                 sensorId = point.sensorSerial,
-                viewMode = viewModeOf(point.sensorSerial)
+                viewMode = viewModeOf(point.sensorSerial),
+                sealedDisplayValue = point.sealedDisplayValue,
+                sealedDisplayViewMode = point.sealedDisplayViewMode
             )
             val calibratedTag = calibrated?.let { " (Calibrated: ${GlucoseFormatter.format(it, isMmol)})" }.orEmpty()
 
@@ -313,9 +321,10 @@ object HistoryExporter {
             for (preset in insulinPresets) {
                 val archived = if (preset.isArchived) "archived" else "enabled"
                 val iob = if (preset.countsTowardIob) "IOB" else "no IOB"
+                val calculation = if (preset.useForCalculation) "calculation" else "no calculation"
                 writer.write(
                     "${preset.displayName}: ${preset.onsetMinutes}-${preset.durationMinutes} min · " +
-                        "$archived · $iob · color ${preset.accentColor}\n"
+                        "$archived · $iob · $calculation · color ${preset.accentColor}\n"
                 )
             }
         }
@@ -357,7 +366,8 @@ object HistoryExporter {
                         sensorSerial = importSerial,
                         value = reading.valueMgDl,
                         rawValue = reading.rawValueMgDl,
-                        rate = 0f
+                        rate = 0f,
+                        source = GlucoseReadingSource.IMPORT,
                     )
                 }
                 if (readings.isNotEmpty()) {

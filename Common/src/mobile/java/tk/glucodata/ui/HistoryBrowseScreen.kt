@@ -2,6 +2,9 @@
 
 package tk.glucodata.ui
 
+import tk.glucodata.ui.components.IconButtonTooltip
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.ButtonDefaults
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,17 +23,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Bloodtype
-import androidx.compose.material.icons.filled.CloudUpload
-import androidx.compose.material.icons.filled.DirectionsRun
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Label
-import androidx.compose.material.icons.filled.Restaurant
-import androidx.compose.material.icons.filled.ShowChart
-import androidx.compose.material.icons.filled.Vaccines
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DateRangePicker
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -43,11 +35,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberDateRangePickerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,8 +55,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import tk.glucodata.ui.components.AppTopBar
 import tk.glucodata.R
+import tk.glucodata.SensorIdentity
 import tk.glucodata.UiRefreshBus
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import tk.glucodata.data.HistoryRepository
+import tk.glucodata.data.TimelineExtents
+import tk.glucodata.data.TimelineRangeSummary
 import tk.glucodata.data.journal.JournalEntry
 import tk.glucodata.data.journal.JournalEntryType
 import tk.glucodata.data.journal.JournalFood
@@ -92,18 +89,31 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import tk.glucodata.ui.symbols.Symbols
+
+/** The viewport a freshly chosen range is loaded for before its chart can say where it is looking: TimeRange.H24, the screen's default. */
+private const val HISTORY_RANGE_FIRST_VIEWPORT_MS = 24L * 60L * 60L * 1000L
 
 private data class HistoryDateSection(
     val date: LocalDate,
     val label: String,
-    val items: List<TimelineRowItem>
+    val items: List<TimelineRowItem>,
+    /** One stable LazyColumn key per item; see [uniqueRowKeys]. */
+    val keys: List<String>
 )
 
 private data class TimelineRowItem(
     val timestamp: Long,
     val point: GlucosePoint?,
-    val journalEntries: List<JournalEntry>
+    val journalEntries: List<JournalEntry>,
+    /** What the row's arrow regresses over; see [rowTrendHistory]. Empty for a journal-only row. */
+    val trendHistory: List<GlucosePoint> = emptyList()
 )
+
+private fun TimelineRowItem.rowKey(): String {
+    val journalKey = journalEntries.joinToString(separator = ",") { it.id.toString() }
+    return "$timestamp-${point?.timestamp ?: "journal"}-$journalKey"
+}
 
 private data class TimelineJournalGrouping(
     val entriesByPointTimestamp: Map<Long, List<JournalEntry>>,
@@ -166,8 +176,11 @@ private fun buildHistorySections(items: List<TimelineRowItem>): List<HistoryDate
     val formatter = SimpleDateFormat("MMM d", Locale.getDefault())
     val zone = ZoneId.systemDefault()
     val sections = ArrayList<HistoryDateSection>()
+    // Keys are unique across the whole list, not per section: LazyColumn requires it.
+    val keys = uniqueRowKeys(items.map(TimelineRowItem::rowKey)).iterator()
     var currentDate: LocalDate? = null
     var currentItems = ArrayList<TimelineRowItem>()
+    var currentKeys = ArrayList<String>()
 
     fun flushSection() {
         val date = currentDate ?: return
@@ -176,46 +189,66 @@ private fun buildHistorySections(items: List<TimelineRowItem>): List<HistoryDate
             HistoryDateSection(
                 date = date,
                 label = formatter.format(Date(currentItems.first().timestamp)),
-                items = currentItems.toList()
+                items = currentItems.toList(),
+                keys = currentKeys.toList()
             )
         )
     }
 
-    for (item in items.sortedByDescending { it.timestamp }) {
+    for (item in items) {
         val itemDate = Instant.ofEpochMilli(item.timestamp).atZone(zone).toLocalDate()
         if (currentDate == null || itemDate != currentDate) {
             flushSection()
             currentDate = itemDate
             currentItems = ArrayList()
+            currentKeys = ArrayList()
         }
         currentItems.add(item)
+        currentKeys.add(keys.next())
     }
     flushSection()
     return sections
 }
 
-private fun resolveAvailableTimelineRange(
-    points: List<GlucosePoint>,
+/**
+ * How far the timeline reaches: the store's ends, from its extents rather than
+ * from the loaded list — which is now only the stretch on screen — widened by
+ * any journal entry outside them.
+ */
+internal fun resolveAvailableTimelineRange(
+    extents: TimelineExtents?,
     entries: List<JournalEntry>
 ): StatsDateRange? {
     val startMillis = listOfNotNull(
-        points.firstOrNull()?.timestamp,
+        extents?.earliestMs,
         entries.minOfOrNull { it.timestamp }
     ).minOrNull() ?: return null
     val endMillis = listOfNotNull(
-        points.lastOrNull()?.timestamp,
+        extents?.latestMs,
         entries.maxOfOrNull { it.timestamp }
     ).maxOrNull() ?: return null
     return StatsDateRange(startMillis = startMillis, endMillis = endMillis)
 }
 
+/**
+ * Journal entries keyed by the timestamp of the reading row they sit on.
+ *
+ * An entry snaps to its nearest reading in [history], and is kept only when that
+ * reading is one of [points]. A list that shows just the newest rows has to pass
+ * the full history: matched against the shown rows alone, a meter reading from
+ * 15:39 lands on the oldest shown row, 15:56, because that is the nearest reading
+ * the list happens to have (#730).
+ */
 fun groupJournalEntriesByReading(
     points: List<GlucosePoint>,
     entries: List<JournalEntry>,
-    maxDistanceMillis: Long = 20L * 60L * 1000L
+    maxDistanceMillis: Long = 20L * 60L * 1000L,
+    history: List<GlucosePoint> = points
 ): Map<Long, List<JournalEntry>> {
     if (points.isEmpty() || entries.isEmpty()) return emptyMap()
-    val sortedPoints = points.sortedBy { it.timestamp }
+    val sortedPoints = history.ascendingByTimestamp()
+    if (sortedPoints.isEmpty()) return emptyMap()
+    val shownTimestamps = if (history === points) null else points.mapTo(HashSet()) { it.timestamp }
     val grouped = linkedMapOf<Long, MutableList<JournalEntry>>()
 
     entries.forEach { entry ->
@@ -236,6 +269,7 @@ fun groupJournalEntriesByReading(
         }
 
         val targetPoint = closestPoint ?: return@forEach
+        if (shownTimestamps != null && targetPoint.timestamp !in shownTimestamps) return@forEach
         if (closestDistance <= maxDistanceMillis) {
             grouped.getOrPut(targetPoint.timestamp) { mutableListOf() }.add(entry)
         }
@@ -244,6 +278,36 @@ fun groupJournalEntriesByReading(
     return grouped.mapValues { (_, groupedEntries) ->
         groupedEntries.sortedByDescending { it.timestamp }
     }
+}
+
+/** Journal entries of one minute that no reading row can carry. */
+internal data class JournalOnlyRow(
+    val timestamp: Long,
+    val entries: List<JournalEntry>
+)
+
+/**
+ * Rows for entries logged after the newest shown reading and too far from it to ride on its
+ * row, or all of them when there are no readings: without a sensor nothing would show them
+ * otherwise. Entries older than that stay out, since they would land above the readings.
+ */
+internal fun journalRowsAfterReadings(
+    entries: List<JournalEntry>,
+    readingEntries: Map<Long, List<JournalEntry>>,
+    newestReadingMillis: Long?,
+    limit: Int = 10
+): List<JournalOnlyRow> {
+    val onReadingRows = readingEntries.values.flatten().mapTo(HashSet()) { it.id }
+    return entries.asSequence()
+        .filter { it.type in JournalEntryType.journalRowTypes && it.id !in onReadingRows }
+        .filter { newestReadingMillis == null || it.timestamp > newestReadingMillis }
+        .groupBy { it.timestamp / 60_000L }
+        .map { (_, minuteEntries) ->
+            val ordered = minuteEntries.sortedByDescending { it.timestamp }
+            JournalOnlyRow(ordered.first().timestamp, ordered)
+        }
+        .sortedByDescending { it.timestamp }
+        .take(limit)
 }
 
 private fun groupJournalEntriesForTimeline(
@@ -266,7 +330,7 @@ private fun groupJournalEntriesForTimeline(
         )
     }
 
-    val sortedPoints = points.sortedBy { it.timestamp }
+    val sortedPoints = points.ascendingByTimestamp()
     val entriesByPoint = linkedMapOf<Long, MutableList<JournalEntry>>()
     val journalOnly = linkedMapOf<Long, MutableList<JournalEntry>>()
 
@@ -308,7 +372,9 @@ private fun groupJournalEntriesForTimeline(
 private fun buildTimelineRows(
     points: List<GlucosePoint>,
     entries: List<JournalEntry>,
-    browseMode: TimelineBrowseMode
+    browseMode: TimelineBrowseMode,
+    /** The whole history, ascending, for the rows' arrows; [points] is the visible slice. */
+    trendSource: List<GlucosePoint> = points
 ): List<TimelineRowItem> {
     val grouping = groupJournalEntriesForTimeline(points, entries)
     val pointRows = points.mapNotNull { point ->
@@ -317,14 +383,16 @@ private fun buildTimelineRows(
             TimelineBrowseMode.HISTORY -> TimelineRowItem(
                 timestamp = point.timestamp,
                 point = point,
-                journalEntries = rowEntries
+                journalEntries = rowEntries,
+                trendHistory = rowTrendHistory(trendSource, point.timestamp)
             )
 
             TimelineBrowseMode.JOURNAL -> rowEntries.takeIf { it.isNotEmpty() }?.let {
                 TimelineRowItem(
                     timestamp = point.timestamp,
                     point = point,
-                    journalEntries = it
+                    journalEntries = it,
+                    trendHistory = rowTrendHistory(trendSource, point.timestamp)
                 )
             }
         }
@@ -340,15 +408,16 @@ private fun buildTimelineRows(
 }
 
 private fun JournalEntryType.historyFilterIcon(): ImageVector = when (this) {
-    JournalEntryType.INSULIN -> Icons.Default.Vaccines
-    JournalEntryType.CARBS -> Icons.Default.Restaurant
-    JournalEntryType.FINGERSTICK -> Icons.Default.Bloodtype
-    JournalEntryType.ACTIVITY -> Icons.Default.DirectionsRun
-    JournalEntryType.NOTE -> Icons.Default.Label
+    JournalEntryType.INSULIN -> Symbols.VaccinesFilled
+    JournalEntryType.CARBS -> Symbols.RestaurantFilled
+    JournalEntryType.FINGERSTICK -> Symbols.BloodtypeFilled
+    JournalEntryType.ACTIVITY -> Symbols.DirectionsRunFilled
+    JournalEntryType.NOTE -> Symbols.LabelFilled
+    JournalEntryType.TEMP_BASAL -> Symbols.VaccinesFilled
 }
 
 private fun HistoryFilterOption.historyFilterIcon(): ImageVector = when (this) {
-    HistoryFilterOption.Readings -> Icons.Default.ShowChart
+    HistoryFilterOption.Readings -> Symbols.ShowChartFilled
     is HistoryFilterOption.Journal -> type.historyFilterIcon()
 }
 
@@ -363,7 +432,9 @@ fun HistoryBrowseScreen(
     targetLow: Float,
     targetHigh: Float,
     graphSmoothingMinutes: Int,
-    collapseSmoothedData: Boolean,
+    /** The window the reading itself carries here; see DataSmoothing.localSmoothingMinutes. */
+    evaluationSmoothingMinutes: Int,
+    graphCollapseMinutes: Int,
     previewWindowMode: Int,
     calibrations: List<tk.glucodata.data.calibration.CalibrationEntity>,
     title: String,
@@ -379,15 +450,33 @@ fun HistoryBrowseScreen(
     onJournalEntryClick: ((JournalEntry) -> Unit)? = null,
     onAddJournalEntry: ((Long, JournalEntryType?, Float?) -> Unit)? = null,
     showTransferActions: Boolean = true,
-    quickAddAlwaysNow: Boolean = false
+    quickAddAlwaysNow: Boolean = false,
+    showRowDelta: Boolean = false,
+    deltaIntervalMinutes: Int = tk.glucodata.GlucoseDelta.DEFAULT_INTERVAL_MINUTES,
+    /**
+     * The whole store's ends. [glucoseHistory] is the stretch loaded around the
+     * chart's viewport plus the live tail, not the whole timeline, so anything
+     * that needs to know how far the data reaches asks this.
+     */
+    timelineExtents: TimelineExtents? = null,
+    /** Reports the chart's viewport so the owner of [glucoseHistory] can load around it. */
+    onVisibleRangeChanged: ((startMs: Long, endMs: Long) -> Unit)? = null,
+    /** What a range of the timeline holds, live; null falls back to the loaded list. */
+    rangeSummaryFlow: ((startMs: Long, endMs: Long) -> kotlinx.coroutines.flow.Flow<TimelineRangeSummary?>)? = null
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
-    val sortedHistory = remember(glucoseHistory) { glucoseHistory.sortedBy { it.timestamp } }
+    val sortedHistory = remember(glucoseHistory) { glucoseHistory.ascendingByTimestamp() }
     val journalPresetsById = remember(journalInsulinPresets) { journalInsulinPresets.associateBy { it.id } }
     val journalFoodsById = remember(journalFoods) { journalFoods.associateBy { it.id } }
-    val availableRange = remember(sortedHistory, journalEntries) {
-        resolveAvailableTimelineRange(sortedHistory, journalEntries)
+    val loadedExtents = remember(sortedHistory) {
+        sortedHistory.takeIf { it.isNotEmpty() }?.let {
+            TimelineExtents(it.first().timestamp, it.last().timestamp, it.size)
+        }
+    }
+    val effectiveExtents = timelineExtents ?: loadedExtents
+    val availableRange = remember(effectiveExtents, journalEntries) {
+        resolveAvailableTimelineRange(effectiveExtents, journalEntries)
     }
 
     var selectedHistoryRange by rememberSaveable(browseMode) {
@@ -403,7 +492,7 @@ fun HistoryBrowseScreen(
     var viewportSnapshot by remember { mutableStateOf<ChartViewportSnapshot?>(null) }
     var showReadingRows by rememberSaveable { mutableStateOf(true) }
     var selectedJournalTypeFilters by rememberSaveable {
-        mutableStateOf(JournalEntryType.entries.map { it.name })
+        mutableStateOf(JournalEntryType.journalRowTypes.map { it.name })
     }
     val selectedJournalTypes = remember(selectedJournalTypeFilters) {
         selectedJournalTypeFilters.mapNotNull { name ->
@@ -425,6 +514,31 @@ fun HistoryBrowseScreen(
     }
     val activeHistory = remember(sortedHistory, activeRange) {
         activeRange?.let { sortedHistory.sliceByTimestampRange(it.startMillis, it.endMillis) } ?: sortedHistory
+    }
+    // What the active range holds across the whole store — the loaded list is
+    // only a window of it. Live, so the count follows the store like it did.
+    val loadedRangeSummary = remember(activeHistory) {
+        activeHistory.takeIf { it.isNotEmpty() }?.let {
+            TimelineRangeSummary(it.size, it.first().timestamp, it.last().timestamp)
+        }
+    }
+    val rangeSummary = if (rangeSummaryFlow != null && activeRange != null) {
+        val flow = remember(activeRange, rangeSummaryFlow) {
+            rangeSummaryFlow(activeRange.startMillis, activeRange.endMillis)
+        }
+        flow.collectAsStateWithLifecycle(initialValue = loadedRangeSummary).value
+    } else {
+        loadedRangeSummary
+    }
+    // A range the loaded stretches do not reach — last month, say — has
+    // nothing on screen to ask for it; ask for its last day here, and the
+    // chart takes over once it has data to report a viewport from.
+    LaunchedEffect(activeRange, rangeSummary?.latestMs, activeHistory.isEmpty(), onVisibleRangeChanged) {
+        val callback = onVisibleRangeChanged ?: return@LaunchedEffect
+        val end = rangeSummary?.latestMs ?: return@LaunchedEffect
+        if (activeHistory.isEmpty()) {
+            callback(end - HISTORY_RANGE_FIRST_VIEWPORT_MS, end)
+        }
     }
     val activeJournalEntries = remember(journalEntries, activeRange) {
         activeRange?.let { range ->
@@ -462,12 +576,45 @@ fun HistoryBrowseScreen(
         buildTimelineRows(
             points = visibleHistory,
             entries = visibleJournalEntries,
-            browseMode = effectiveBrowseMode
+            browseMode = effectiveBrowseMode,
+            trendSource = sortedHistory
         )
     }
     val visibleSections = remember(visibleTimelineRows) { buildHistorySections(visibleTimelineRows) }
-    val journalMarkers = remember(filteredJournalEntries, journalPresetsById, journalFoodsById, unit, activeHistory) {
-        buildJournalChartMarkers(filteredJournalEntries, journalPresetsById, unit, activeHistory, journalFoodsById)
+    // The reading rows' "Δ", the dashboard's setting and function: null while the
+    // setting is off, so the row's slot stays hidden exactly as it does today. The
+    // index is built once per history; the visible window only asks it.
+    // The Δ states a movement, so it reads the reading as the app reasons with it rather
+    // than as it was stored — the same series the dashboard, the notification and the delta
+    // alarms use. Built once per history alongside the index it feeds. Not thinned: the
+    // rows list every stored reading, and each row's Δ must start from that row's own reading.
+    val evaluationHistory = remember(sortedHistory, evaluationSmoothingMinutes) {
+        buildSmoothedConsumerHistory(
+            points = sortedHistory,
+            evaluationSmoothingMinutes = evaluationSmoothingMinutes,
+            evaluationCollapseMinutes = 0
+        )
+    }
+    val rowDeltaIndex = remember(showRowDelta, evaluationHistory) {
+        if (showRowDelta) {
+            RowDeltaIndex(
+                evaluationHistory,
+                sameSensor = SensorIdentity::matches,
+                isShared = { HistoryRepository.isImportedHistorySerial(it) }
+            )
+        } else null
+    }
+    val rowDeltas = remember(rowDeltaIndex, visibleTimelineRows, unit, deltaIntervalMinutes) {
+        rowDeltaIndex?.deltasFor(
+            visibleTimelineRows.mapNotNull(TimelineRowItem::point),
+            tk.glucodata.ui.util.GlucoseFormatter.isMmol(unit),
+            deltaIntervalMinutes
+        ).orEmpty()
+    }
+    // Not keyed on the history: the markers do not depend on it, and keying on
+    // it rebuilt them — and so recomposed the chart — on every new reading.
+    val journalMarkers = remember(filteredJournalEntries, journalPresetsById, journalFoodsById, unit) {
+        buildJournalChartMarkers(filteredJournalEntries, journalPresetsById, unit, journalFoodsById)
     }
     val journalEntriesById = remember(filteredJournalEntries) { filteredJournalEntries.associateBy { it.id } }
 
@@ -497,65 +644,57 @@ fun HistoryBrowseScreen(
 
     Scaffold(
         topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = title,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                },
-                navigationIcon = {
-                    onBack?.let { handleBack ->
-                        IconButton(onClick = handleBack) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = null
-                            )
-                        }
-                    }
-                },
+            AppTopBar(
+                title = title,
+                onNavigateBack = onBack,
                 actions = {
                     if (showTransferActions) {
                         if (journalEnabled && onAddJournalEntry != null) {
-                            IconButton(
-                                onClick = {
-                                    onAddJournalEntry(
-                                        journalQuickAddTimestamp(
-                                            viewportSnapshot?.selectedPoint?.timestamp,
-                                            System.currentTimeMillis(),
-                                            quickAddAlwaysNow
-                                        ),
-                                        selectedJournalTypes.singleOrNull(),
-                                        viewportSnapshot?.selectedPoint?.value
-                                            ?.takeIf { !quickAddAlwaysNow }
+                            IconButtonTooltip(stringResource(R.string.additem)) {
+                                IconButton(
+                                    onClick = {
+                                        onAddJournalEntry(
+                                            journalQuickAddTimestamp(
+                                                viewportSnapshot?.selectedPoint?.timestamp,
+                                                System.currentTimeMillis(),
+                                                quickAddAlwaysNow
+                                            ),
+                                            selectedJournalTypes.singleOrNull(),
+                                            viewportSnapshot?.selectedPoint?.value
+                                                ?.takeIf { !quickAddAlwaysNow }
+                                        )
+                                    },
+                                    shapes = IconButtonDefaults.shapes()
+                                ) {
+                                    Icon(
+                                        imageVector = Symbols.AddFilled,
+                                        contentDescription = stringResource(R.string.additem)
                                     )
                                 }
-                            ) {
+                            }
+                        }
+                        IconButtonTooltip(stringResource(R.string.export_data)) {
+                            IconButton(onClick = { showExportSheet = true }, shapes = IconButtonDefaults.shapes()) {
                                 Icon(
-                                    imageVector = Icons.Filled.Add,
-                                    contentDescription = null
+                                    imageVector = Symbols.CloudUploadFilled,
+                                    contentDescription = stringResource(R.string.export_data)
                                 )
                             }
                         }
-                        IconButton(onClick = { showExportSheet = true }) {
-                            Icon(
-                                imageVector = Icons.Filled.CloudUpload,
-                                contentDescription = stringResource(R.string.export_data)
-                            )
-                        }
-                        IconButton(onClick = { importLauncher.launch(arrayOf("text/csv", "text/tab-separated-values", "text/plain", "*/*")) }) {
-                            Icon(
-                                imageVector = Icons.Filled.FolderOpen,
-                                contentDescription = stringResource(R.string.import_data)
-                            )
+                        IconButtonTooltip(stringResource(R.string.import_data)) {
+                            IconButton(onClick = { importLauncher.launch(arrayOf("text/csv", "text/tab-separated-values", "text/plain", "*/*")) }, shapes = IconButtonDefaults.shapes()) {
+                                Icon(
+                                    imageVector = Symbols.FolderOpenFilled,
+                                    contentDescription = stringResource(R.string.import_data)
+                                )
+                            }
                         }
                     }
                 }
             )
         }
     ) { innerPadding ->
-        if (sortedHistory.isEmpty() && journalEntries.isEmpty()) {
+        if (effectiveExtents == null && journalEntries.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -585,8 +724,10 @@ fun HistoryBrowseScreen(
                         hasData = visibleTimelineRows.isNotEmpty(),
                         readingCount = if (effectiveBrowseMode == TimelineBrowseMode.JOURNAL) {
                             visibleTimelineRows.size
+                        } else if (journalEnabled && !showReadingRows) {
+                            0
                         } else {
-                            filteredHistory.size
+                            rangeSummary?.readingCount ?: 0
                         },
                         countLabelResId = if (effectiveBrowseMode == TimelineBrowseMode.JOURNAL) {
                             R.string.journal_visible_events
@@ -602,39 +743,46 @@ fun HistoryBrowseScreen(
                 }
             }
 
-            if (activeHistory.isNotEmpty()) {
+            if (activeHistory.isNotEmpty() || rangeSummary != null) {
                 item(key = "history-chart") {
                     Box(modifier = Modifier.padding(start = 16.dp, top = 12.dp, end = 16.dp)) {
-                        DashboardChartSection(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(420.dp),
-                            appChartRangeColors = chartRangeColors,
-                            glucoseHistory = activeHistory,
-                            journalMarkers = journalMarkers,
-                            graphSmoothingMinutes = graphSmoothingMinutes,
-                            collapseSmoothedData = collapseSmoothedData,
-                            previewWindowMode = previewWindowMode,
-                            graphLow = graphLow,
-                            graphHigh = graphHigh,
-                            targetLow = targetLow,
-                            targetHigh = targetHigh,
-                            unit = unit,
-                            viewMode = viewMode,
-                            calibrations = calibrations,
-                            onTimeRangeSelected = { selectedChartRange = it },
-                            selectedTimeRange = selectedChartRange,
-                            isExpanded = false,
-                            expandedProgress = 0f,
-                            onToggleExpanded = null,
-                            onPointClick = onPointClick,
-                            onCalibrationClick = null,
-                            onJournalMarkerClick = { entryId ->
-                                journalEntriesById[entryId]?.let { onJournalEntryClick?.invoke(it) }
-                            },
-                            resetToLatestOnResume = false,
-                            onViewportSnapshotChanged = { viewportSnapshot = it }
-                        )
+                        FontScaleCap {
+                            DashboardChartSection(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(420.dp),
+                                appChartRangeColors = chartRangeColors,
+                                glucoseHistory = activeHistory,
+                                // The chart may pan over the whole active range, of
+                                // which it holds a window; "latest" is the range's
+                                // last reading, as it was when the list was the range.
+                                dataBounds = rangeSummary?.let { ChartDataBounds(it.earliestMs, it.latestMs) },
+                                onVisibleRangeChanged = onVisibleRangeChanged,
+                                journalMarkers = journalMarkers,
+                                graphSmoothingMinutes = graphSmoothingMinutes,
+                                graphCollapseMinutes = graphCollapseMinutes,
+                                previewWindowMode = previewWindowMode,
+                                graphLow = graphLow,
+                                graphHigh = graphHigh,
+                                targetLow = targetLow,
+                                targetHigh = targetHigh,
+                                unit = unit,
+                                viewMode = viewMode,
+                                calibrations = calibrations,
+                                onTimeRangeSelected = { selectedChartRange = it },
+                                selectedTimeRange = selectedChartRange,
+                                isExpanded = false,
+                                expandedProgress = 0f,
+                                onToggleExpanded = null,
+                                onPointClick = onPointClick,
+                                onCalibrationClick = null,
+                                onJournalMarkerClick = { entryId ->
+                                    journalEntriesById[entryId]?.let { onJournalEntryClick?.invoke(it) }
+                                },
+                                resetToLatestOnResume = false,
+                                onViewportSnapshotChanged = { viewportSnapshot = it }
+                            )
+                        }
                     }
                 }
             }
@@ -642,7 +790,7 @@ fun HistoryBrowseScreen(
                 item(key = "history-journal-filter") {
                     val filterOptions = remember {
                         listOf(HistoryFilterOption.Readings) +
-                            JournalEntryType.entries.map { HistoryFilterOption.Journal(it) }
+                            JournalEntryType.journalRowTypes.map { HistoryFilterOption.Journal(it) }
                     }
                     val selectedFilterOptions = remember(showReadingRows, selectedJournalTypes) {
                         buildList {
@@ -745,10 +893,7 @@ fun HistoryBrowseScreen(
 
                     itemsIndexed(
                         items = section.items,
-                        key = { index, item ->
-                            val journalKey = item.journalEntries.joinToString(separator = ",") { it.id.toString() }
-                            "${item.timestamp}-${item.point?.timestamp ?: "journal"}-$journalKey-$index"
-                        }
+                        key = { index, _ -> section.keys[index] }
                     ) { index, item ->
                         val readingPoint = item.point
                         if (readingPoint != null) {
@@ -756,9 +901,11 @@ fun HistoryBrowseScreen(
                                 point = readingPoint,
                                 unit = unit,
                                 viewMode = viewMode,
-                                index = index,
+                                index = 0,
                                 totalCount = section.items.size,
-                                history = section.items.mapNotNull(TimelineRowItem::point),
+                                history = item.trendHistory,
+                                deltaText = rowDeltas[readingPoint]?.text,
+                                deltaRateMgdlPerMinute = rowDeltas[readingPoint]?.rateMgdlPerMinute,
                                 sensorId = sensorId,
                                 calibrations = calibrations,
                                 highlightLeadRow = false,
@@ -852,13 +999,15 @@ fun HistoryBrowseScreen(
                         viewportSnapshot = null
                         showDateRangePicker = false
                     },
-                    enabled = canSaveRange
+                    enabled = canSaveRange,
+                    shapes = ButtonDefaults.shapes(),
+                    contentPadding = ButtonDefaults.TextButtonContentPadding
                 ) {
                     Text(text = stringResource(R.string.save))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDateRangePicker = false }) {
+                TextButton(onClick = { showDateRangePicker = false }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
                     Text(text = stringResource(R.string.cancel))
                 }
             }
@@ -891,8 +1040,7 @@ private fun HistoryDateMarker(
     Text(
         text = label,
         modifier = modifier,
-        style = MaterialTheme.typography.titleSmall,
-        fontWeight = FontWeight.SemiBold,
+        style = MaterialTheme.typography.titleSmallEmphasized,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )
 }

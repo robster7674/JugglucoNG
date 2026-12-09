@@ -19,15 +19,31 @@
 /*                                                                                   */
 /*      Fri Nov 21 11:08:14 CET 2025                                                 */
 #pragma once 
+#include <atomic>
+#include <memory>
 #include <vector>
 #include <string_view>
 #include <span>
 #include <openssl/ssl.h>
 
 using namespace std::literals;
+
+struct HTTPSRequestOptions {
+    int timeoutMilliseconds = 15000;
+    // When positive, replaces the deadline once the request has been sent, so
+    // a server that holds a long-poll is not abandoned mid-wait.
+    int responseTimeoutMilliseconds = 0;
+    std::shared_ptr<const std::atomic_bool> cancelled;
+    // A second, independent stop signal, e.g. a rendezvous server whose
+    // attempt lost to another server while the negotiation itself goes on.
+    std::shared_ptr<const std::atomic_bool> superseded;
+    bool verifyCertificate = true;
+};
+
 class ContextHTTPS {
+friend class TurnStreamRelay;
 private:
-    SSL_CTX* ctx ;
+    SSL_CTX* ctx=nullptr;
     bool error=false;
 static bool initLibrary();
 public:
@@ -35,14 +51,14 @@ public:
     static ContextHTTPS &getContext() ;
     ContextHTTPS();
     ~ContextHTTPS();
-std::pair<std::vector<char>,int>request(const std::string_view host,int port,const std::string_view path,const std::string_view TYPE,const std::span<const char> input, const std::string_view header={});
-std::pair<std::vector<char>,int>   getRequest(const std::string_view host,int port,const std::string_view path,const std::span<const char> input={}, const std::string_view header={})  {
-    return  request(host, port,path,"GET"sv, input,header) ;
+std::pair<std::vector<char>,int> request(const std::string_view host,int port,const std::string_view path,const std::string_view TYPE,const std::span<const char> input, const std::string_view header={}, const HTTPSRequestOptions &options={});
+std::pair<std::vector<char>,int>   getRequest(const std::string_view host,int port,const std::string_view path,const std::span<const char> input={}, const std::string_view header={}, const HTTPSRequestOptions &options={})  {
+    return  request(host, port,path,"GET"sv, input,header,options) ;
     }
-std::pair<std::vector<char>,int>  putRequest(const std::string_view host,int port,const std::string_view path,const std::span<const char> input={}, const std::string_view header={})  {
-    return  request(host, port,path,"PUT"sv, input,header) ;
+std::pair<std::vector<char>,int>  putRequest(const std::string_view host,int port,const std::string_view path,const std::span<const char> input={}, const std::string_view header={}, const HTTPSRequestOptions &options={})  {
+    return  request(host, port,path,"PUT"sv, input,header,options) ;
     }
-std::pair<std::vector<char>,int>  postRequest(const std::string_view host,int port,const std::string_view path,const std::span<const char> input={}, const std::string_view header={})  {
-    return  request(host, port,path,"POST"sv, input,header) ;
+std::pair<std::vector<char>,int>  postRequest(const std::string_view host,int port,const std::string_view path,const std::span<const char> input={}, const std::string_view header={}, const HTTPSRequestOptions &options={})  {
+    return  request(host, port,path,"POST"sv, input,header,options) ;
     }
  };

@@ -9,11 +9,10 @@ import androidx.core.app.NotificationCompat
 import androidx.wear.ongoing.OngoingActivity
 import androidx.wear.ongoing.Status
 
-object WearOngoingActivity {
+object WearOngoingActivity : OngoingNotification {
     private const val LOG_ID = "WearOngoingActivity"
 
-    @JvmStatic
-    fun attach(context: Context, notification: Notification, notificationId: Int): Notification {
+    override fun attach(context: Context, notification: Notification, notificationId: Int): Notification {
         return try {
             val builder = NotificationCompat.Builder(context, notification)
             OngoingActivity.Builder(context, notificationId, builder)
@@ -32,14 +31,27 @@ object WearOngoingActivity {
         }
     }
 
-    @JvmStatic
-    fun updateStatus(context: Context?, notificationId: Int) {
+    override fun updateStatus(context: Context?, notificationId: Int) {
         context ?: return
         try {
             OngoingActivity.recoverOngoingActivity(context, notificationId)
                 ?.update(context, status(context))
         } catch (th: Throwable) {
             Log.stack(LOG_ID, "updateStatus", th)
+        }
+    }
+
+    override fun updateStatusText(context: Context?, notificationId: Int, text: String): Boolean {
+        context ?: return false
+        if (text.isBlank()) return false
+        return try {
+            val activity = OngoingActivity.recoverOngoingActivity(context, notificationId)
+                ?: return false
+            activity.update(context, Status.forPart(Status.TextPart(text)))
+            true
+        } catch (th: Throwable) {
+            Log.stack(LOG_ID, "updateStatusText", th)
+            false
         }
     }
 

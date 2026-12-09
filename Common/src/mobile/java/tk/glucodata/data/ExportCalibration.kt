@@ -2,6 +2,7 @@ package tk.glucodata.data
 
 import kotlin.math.abs
 import tk.glucodata.CurrentDisplaySource
+import tk.glucodata.chart.HistoryChartModelBuilder
 import tk.glucodata.data.calibration.CalibrationManager
 import tk.glucodata.ui.util.GlucoseFormatter
 
@@ -23,6 +24,17 @@ object ExportCalibration {
     /** viewMode 1/3 mean the sensor's primary lane is the raw signal, not auto. */
     private fun isRawMode(viewMode: Int): Boolean = viewMode == 1 || viewMode == 3
 
+    /**
+     * The stored value the projection starts from: the raw lane in raw mode, the auto
+     * lane otherwise, or null when that lane has nothing usable. Split out because
+     * "which lane" is the whole of the disagreement this object exists to prevent
+     * (issue #130), and it is the one decision here that needs no database to test.
+     */
+    fun laneBaseValue(autoDisplayValue: Float, rawDisplayValue: Float, viewMode: Int): Float? {
+        val base = if (isRawMode(viewMode)) rawDisplayValue else autoDisplayValue
+        return base.takeIf { it.isFinite() && it > 0.1f }
+    }
+
     /** Per-run cache so we resolve a sensor's viewMode once, not once per reading. */
     fun viewModeResolver(): (String?) -> Int {
         val cache = HashMap<String, Int>()
@@ -36,27 +48,35 @@ object ExportCalibration {
     /**
      * Calibrated value (in the user's display unit) for a stored reading already
      * expressed in display units, or null when no non-destructive calibration
-     * applies. Null is returned when:
-     *  - no active software calibration exists for this sensor's primary lane,
-     *  - the base value is missing/unusable, or
-     *  - "overwrite sensor values" is on — there the stored value is already
-     *    calibrated at rest, so the raw column already carries the calibrated
-     *    number and a projection would double-apply.
+     * applies. Null is returned when no active software calibration exists for
+     * this sensor's primary lane, or the base value is missing/unusable.
+     *
+     * [sealedDisplayValue] wins outright when present, in whichever lane it was
+     * recorded: it is the main value the user was shown (see
+     * [HistoryChartModelBuilder.recordedMainValue]). An export that recomputed
+     * a value the user was shown a different number for would contradict both
+     * the chart and Nightscout, which is the disagreement this file exists to
+     * prevent.
      *
      * @param autoDisplayValue the stored auto value in display units
      * @param rawDisplayValue   the stored raw value in display units
+     * @param sealedDisplayValue the recorded displayed value, in display units
+     * @param sealedDisplayViewMode the view mode in force when [sealedDisplayValue]
+     *   was recorded (0/2 auto, 1/3 raw). Provenance only; it does not gate the
+     *   record.
      */
     fun calibratedDisplayValue(
         autoDisplayValue: Float,
         rawDisplayValue: Float,
         timestamp: Long,
         sensorId: String?,
-        viewMode: Int
+        viewMode: Int,
+        sealedDisplayValue: Float? = null,
+        sealedDisplayViewMode: Int? = null
     ): Float? {
-        if (CalibrationManager.shouldOverwriteSensorValues()) return null
         val raw = isRawMode(viewMode)
-        val base = if (raw) rawDisplayValue else autoDisplayValue
-        if (!base.isFinite() || base <= 0.1f) return null
+        sealedDisplayValue?.takeIf { it.isFinite() && it > 0.1f }?.let { return it }
+        val base = laneBaseValue(autoDisplayValue, rawDisplayValue, viewMode) ?: return null
         val calSensorId = sensorId?.takeIf { it.isNotBlank() }
         if (!CalibrationManager.hasActiveCalibration(raw, calSensorId)) return null
         val calibrated = CalibrationManager.getCalibratedValue(
@@ -81,7 +101,9 @@ object ExportCalibration {
         timestamp: Long,
         sensorId: String?,
         viewMode: Int,
-        isMmol: Boolean
+        isMmol: Boolean,
+        sealedMgDl: Float? = null,
+        sealedViewMode: Int? = null
     ): Float? {
         val autoDisplay = GlucoseFormatter.displayFromMgDl(autoMgDl, isMmol)
         val rawDisplay = GlucoseFormatter.displayFromMgDl(rawMgDl, isMmol)
@@ -90,7 +112,9 @@ object ExportCalibration {
             rawDisplayValue = rawDisplay,
             timestamp = timestamp,
             sensorId = sensorId,
-            viewMode = viewMode
+            viewMode = viewMode,
+            sealedDisplayValue = sealedMgDl?.let { GlucoseFormatter.displayFromMgDl(it, isMmol) },
+            sealedDisplayViewMode = sealedViewMode
         ) ?: return null
         return if (isMmol) GlucoseFormatter.mmolToMg(calibratedDisplay) else calibratedDisplay
     }

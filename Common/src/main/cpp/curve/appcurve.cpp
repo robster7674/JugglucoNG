@@ -758,7 +758,7 @@ void JCurve::showscanner(NVGcontext *avg, const SensorGlucoseData *hist,
   buf[len++] = ' ';
   char *buf1 = buf + len;
   --len;
-  const int32_t gluval = last.g;
+  const int32_t gluval = last.getmgdL();
   int len1;
   float endtime = x, sensleft = 0.0f;
 
@@ -852,7 +852,7 @@ void JCurve::showscanner(NVGcontext *avg, const SensorGlucoseData *hist,
   }
 #endif
 
-  showok(avg, (last.g > 70 && last.g <= 140),
+  showok(avg, (last.getmgdL() > 70 && last.getmgdL() <= 140),
          ((y - dtop) < (dheight / 2)) ? false : true);
 }
 
@@ -1044,7 +1044,9 @@ strconcat getsensortext(const SensorGlucoseData *hist) {
 
   // Check for sensor errors
   if (hist->hasSensorError(nu)) {
-    return strconcat(std::string_view(""), std::string_view("Sensor Error"));
+    return strconcat(std::string_view(""),
+                     std::string_view(hist->replacesensor ? "Replace Sensor?"
+                                                          : "Sensor Error"));
   }
 
   // Check connection status
@@ -1081,8 +1083,7 @@ void processglucosevalue(int sendindex, int newstart) {
       if (dif < maxbluetoothage) {
         sensor *senso = sensors->getsensor(sendindex);
         logprint("finished=%d not finished %s ", senso->finished, ctime(&tim));
-        if (senso->finished) {
-          senso->finished = 0;
+        if (senso->finished && senso->reactivateFromData()) {
           backup->resensordata(sendindex);
         }
 

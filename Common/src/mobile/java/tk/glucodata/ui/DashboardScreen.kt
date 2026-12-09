@@ -19,7 +19,6 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -28,8 +27,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.material3.Slider
 import tk.glucodata.ui.components.StyledSwitch
@@ -48,6 +45,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -63,9 +61,6 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.unit.sp
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.surfaceColorAtElevation
@@ -80,6 +75,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.graphics.RectangleShape
@@ -131,11 +127,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.shrinkHorizontally
 
-import androidx.compose.material.icons.automirrored.filled.LastPage
-import androidx.compose.material.icons.filled.ArrowForward
-import androidx.compose.material.icons.filled.AccessTime
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Download
 import kotlinx.coroutines.launch
 import tk.glucodata.CurrentDisplaySource
 import tk.glucodata.DataSmoothing
@@ -149,25 +140,31 @@ import tk.glucodata.R
 import tk.glucodata.MainActivity
 import tk.glucodata.UiRefreshBus
 import android.widget.Toast
+import tk.glucodata.data.journal.JournalChartMarker
+import tk.glucodata.data.journal.JournalDashboardVisibility
 import tk.glucodata.data.journal.JournalEntry
 import tk.glucodata.data.journal.JournalEntryType
 import tk.glucodata.data.journal.JournalFood
 import tk.glucodata.data.journal.JournalInsulinPreset
-import tk.glucodata.data.prediction.calculateForecastDoseRecommendation
-import tk.glucodata.data.prediction.ForecastDoseRecommendation
 import tk.glucodata.data.prediction.GlucosePredictionSeries
-import tk.glucodata.data.prediction.GlucosePredictionSeriesKind
+import tk.glucodata.data.prediction.StateDoseHint
+import tk.glucodata.data.prediction.StateDoseHintCalculator
+import tk.glucodata.data.prediction.StateDoseHintContinuity
+import tk.glucodata.data.prediction.StateDoseHintDisplaySnapshot
+import tk.glucodata.data.prediction.StateDoseHintEvaluation
 import tk.glucodata.data.prediction.PredictiveSimulationSettings
 import tk.glucodata.data.prediction.buildGlucosePrediction
 import tk.glucodata.ui.journal.JournalDoseProfile
 import tk.glucodata.ui.journal.JournalEntrySheet
 import tk.glucodata.ui.journal.JournalExpandableFab
+import tk.glucodata.ui.restricted.addableSensorTypes
+import tk.glucodata.ui.journal.rememberJournalCob
 import tk.glucodata.ui.journal.JournalFloatingActionMenu
 import tk.glucodata.ui.journal.JournalInlineChip
 import tk.glucodata.ui.journal.JournalSettingsScreen
 import tk.glucodata.data.journal.JournalIobCalculator
 import tk.glucodata.data.journal.JournalActiveInsulinSummary
-import tk.glucodata.drivers.nightscout.NightscoutFollowerDeviceStatus
+import tk.glucodata.RemoteIobSnapshot
 import tk.glucodata.ui.journal.buildJournalChartMarkers
 import tk.glucodata.ui.journal.journalQuickAddTimestamp
 import tk.glucodata.ui.viewmodel.DashboardViewModel
@@ -176,31 +173,12 @@ import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.os.LocaleListCompat
 import androidx.compose.ui.res.stringResource
 import java.util.Locale
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.Cloud
-import androidx.compose.material.icons.filled.Menu
-import androidx.compose.material3.Icon
 import androidx.compose.ui.platform.LocalUriHandler
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import java.io.File
-import androidx.compose.material.icons.filled.ShowChart
-import androidx.compose.material.icons.outlined.ShowChart
-import androidx.compose.material.icons.filled.Sensors
-import androidx.compose.material.icons.outlined.Sensors
-import androidx.compose.material.icons.outlined.BarChart
-import androidx.compose.material.icons.filled.Insights
-import androidx.compose.material.icons.outlined.Insights
-import androidx.compose.material.icons.filled.Analytics
-import androidx.compose.material.icons.outlined.Analytics
-import androidx.compose.material.icons.outlined.LegendToggle
-import androidx.compose.material.icons.rounded.TrendingUp
-import androidx.compose.material.icons.rounded.TrendingDown
-import androidx.compose.material.icons.rounded.TrendingFlat
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.LifecycleEventObserver
 import tk.glucodata.ui.components.CardPosition
@@ -229,14 +207,10 @@ import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculateCentroidSize
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.animation.Crossfade
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -282,6 +256,9 @@ fun DashboardScreen(
     onNavigateToMqAccount: () -> Unit = {},
     onNavigateToReadiness: () -> Unit = {},
     onNavigateToAppUpdates: () -> Unit = {},
+    onNavigateToQuietWindow: () -> Unit = {},
+    onNavigateToPredictionModelProfile: () -> Unit = {},
+    onNavigateToSensors: () -> Unit = {},
     onTriggerCalibration: (CalibrationSheetState) -> Unit = {}
 ) {
     // Read once here: the LazyColumns below use Arrangement.spacedBy, which reserves its gap
@@ -289,6 +266,7 @@ fun DashboardScreen(
     // push the whole dashboard down by one gap whenever there is no update to announce.
     val appUpdateBannerVisible = rememberAppUpdateBannerVisible()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val view = LocalView.current
     val dashboardPrefs = remember(context) {
         context.getSharedPreferences("tk.glucodata_preferences", Context.MODE_PRIVATE)
@@ -303,25 +281,39 @@ fun DashboardScreen(
     LaunchedEffect(timeRange) {
         dashboardPrefs.edit().putString("dashboard_chart_time_range", timeRange.name).apply()
     }
-    val currentGlucose by viewModel.currentGlucose.collectAsState()
-    val currentRate by viewModel.currentRate.collectAsState()
-    val sensorName by viewModel.sensorName.collectAsState()
-    val daysRemaining by viewModel.daysRemaining.collectAsState()
-    val glucoseHistory by viewModel.glucoseHistory.collectAsState()
-    val multiSensorDisplay by viewModel.multiSensorDisplay.collectAsState()
-    val peerCurrentReadings by viewModel.peerCurrentReadings.collectAsState()
-    val selectedSensorIds by viewModel.selectedSensorIds.collectAsState()
-    val sensorViewModes by viewModel.sensorViewModes.collectAsState()
+    val currentGlucose by viewModel.currentGlucose.collectAsStateWithLifecycle()
+    val currentRate by viewModel.currentRate.collectAsStateWithLifecycle()
+    val sensorName by viewModel.sensorName.collectAsStateWithLifecycle()
+    val daysRemaining by viewModel.daysRemaining.collectAsStateWithLifecycle()
+    val glucoseHistory by viewModel.glucoseHistory.collectAsStateWithLifecycle()
+    if (tk.glucodata.BuildConfig.DEBUG) {
+        LaunchedEffect(glucoseHistory) {
+            android.util.Log.d("DashboardHistory", "compose count=${glucoseHistory.size} latest=${glucoseHistory.lastOrNull()?.timestamp}")
+        }
+    }
+    val timelineExtents by viewModel.timelineExtents.collectAsStateWithLifecycle()
+    // Only once there is data to draw: with bounds alone the chart would compose
+    // empty and paint its axes over nothing for the frames before the first
+    // readings land, where it used to appear complete in one frame. The live
+    // tail is always loaded, so data is never far behind the bounds.
+    val chartDataBounds = remember(timelineExtents, glucoseHistory.isEmpty()) {
+        timelineExtents?.takeIf { glucoseHistory.isNotEmpty() }?.let { ChartDataBounds(it.earliestMs, it.latestMs) }
+    }
+    val multiSensorDisplay by viewModel.multiSensorDisplay.collectAsStateWithLifecycle()
+    val mainSensorOwnership by viewModel.mainSensorOwnership.collectAsStateWithLifecycle()
+    val peerCurrentReadings by viewModel.peerCurrentReadings.collectAsStateWithLifecycle()
+    val selectedSensorIds by viewModel.selectedSensorIds.collectAsStateWithLifecycle()
+    val sensorViewModes by viewModel.sensorViewModes.collectAsStateWithLifecycle()
     // Multi-sensor mode is active whenever more than one sensor is selected —
     // stable across new readings, so per-row tinting never flashes uncolored.
     val multiSensorActive = selectedSensorIds.size > 1
-    val unit by viewModel.unit.collectAsState()
-    val graphLow by viewModel.graphLow.collectAsState()
-    val graphHigh by viewModel.graphHigh.collectAsState()
-    val targetLow by viewModel.targetLow.collectAsState()
-    val targetHigh by viewModel.targetHigh.collectAsState()
-    val veryLowThreshold by viewModel.veryLowThreshold.collectAsState()
-    val veryHighThreshold by viewModel.veryHighThreshold.collectAsState()
+    val unit by viewModel.unit.collectAsStateWithLifecycle()
+    val graphLow by viewModel.graphLow.collectAsStateWithLifecycle()
+    val graphHigh by viewModel.graphHigh.collectAsStateWithLifecycle()
+    val targetLow by viewModel.targetLow.collectAsStateWithLifecycle()
+    val targetHigh by viewModel.targetHigh.collectAsStateWithLifecycle()
+    val veryLowThreshold by viewModel.veryLowThreshold.collectAsStateWithLifecycle()
+    val veryHighThreshold by viewModel.veryHighThreshold.collectAsStateWithLifecycle()
     // Read outside the lazy list: an item that renders nothing still costs the list's
     // inter-item spacing, so the row has to be omitted rather than emitted empty.
     val showPinnedStats = tk.glucodata.ui.stats.hasPinnedStats()
@@ -334,51 +326,86 @@ fun DashboardScreen(
     // Same reason as pinnedStatsWindow above: owned here so the open metric picker survives
     // the portrait/landscape call-site swap instead of silently closing on rotation.
     val pinnedStatsEditingSlot = rememberSaveable { mutableStateOf<Int?>(null) }
-    val chartSmoothingMinutes by viewModel.chartSmoothingMinutes.collectAsState()
-    val dataSmoothingGraphOnly by viewModel.dataSmoothingGraphOnly.collectAsState()
-    val dataSmoothingCollapseChunks by viewModel.dataSmoothingCollapseChunks.collectAsState()
-    val dataSmoothingExchangeOnly by viewModel.dataSmoothingExchangeOnly.collectAsState()
-    val visualSmoothingMinutes = if (dataSmoothingExchangeOnly) 0 else chartSmoothingMinutes
-    val previewWindowMode by viewModel.previewWindowMode.collectAsState()
-    val journalEnabled by viewModel.journalEnabled.collectAsState()
-    val journalEiobDisplayEnabled by viewModel.journalEiobDisplayEnabled.collectAsState()
-    val journalQuickAddAlwaysNow by viewModel.journalQuickAddAlwaysNow.collectAsState()
-    val journalDashboardQuickAdd by viewModel.journalDashboardQuickAddButton.collectAsState()
-    val glucoseRangeColorsDisplayEnabled by viewModel.glucoseValueRangeColorsEnabled.collectAsState()
-    val glucoseArrowForecastEnabled by viewModel.glucoseArrowForecastColorsEnabled.collectAsState()
-    val appChartRangeColorsEnabled by viewModel.glucoseAppChartRangeColorsEnabled.collectAsState()
-    val dashboardShowDelta by viewModel.dashboardShowDelta.collectAsState()
-    val dashboardRowsShowDelta by viewModel.dashboardRowsShowDelta.collectAsState()
-    val deltaIntervalMinutes by viewModel.deltaIntervalMinutes.collectAsState()
-    val journalDoseCalculatorEnabled by viewModel.journalDoseCalculatorEnabled.collectAsState()
-    val journalFoodMacrosEnabled by viewModel.journalFoodMacrosEnabled.collectAsState()
-    val journalFoodLibraryEnabled by viewModel.journalFoodLibraryEnabled.collectAsState()
-    val predictiveSimulationEnabled by viewModel.predictiveSimulationEnabled.collectAsState()
-    val predictionTrendMomentumEnabled by viewModel.predictionTrendMomentumEnabled.collectAsState()
-    val predictionCarbRatioGramsPerUnit by viewModel.predictionCarbRatioGramsPerUnit.collectAsState()
-    val predictionInsulinSensitivityMgDlPerUnit by viewModel.predictionInsulinSensitivityMgDlPerUnit.collectAsState()
-    val predictionModelProfile by viewModel.predictionModelProfile.collectAsState()
-    val predictionDoseTargetMgDl by viewModel.predictionDoseTargetMgDl.collectAsState()
-    val predictionCarbAbsorptionGramsPerHour by viewModel.predictionCarbAbsorptionGramsPerHour.collectAsState()
-    val predictionHorizonMinutes by viewModel.predictionHorizonMinutes.collectAsState()
-    val journalEntries by viewModel.journalEntries.collectAsState()
-    val journalInsulinPresets by viewModel.journalInsulinPresets.collectAsState()
-    val journalFoods by viewModel.journalFoods.collectAsState()
-    val sensorStatus by viewModel.sensorStatus.collectAsState()
-    val sensorProgress by viewModel.sensorProgress.collectAsState()
-    val viewMode by viewModel.viewMode.collectAsState()
-    val isLoading by viewModel.isLoading.collectAsState()
-    val activeSensorList by viewModel.activeSensorList.collectAsState()
-    val sensorHoursRemaining by viewModel.sensorHoursRemaining.collectAsState()
-    val currentDay by viewModel.currentDay.collectAsState()
-    val predictionCalibrationRefresh by UiRefreshBus.revision.collectAsState(initial = 0L)
-    val calibrationRevision by tk.glucodata.data.calibration.CalibrationManager.revision.collectAsState()
+    val chartSmoothingMinutes by viewModel.chartSmoothingMinutes.collectAsStateWithLifecycle()
+    val dataSmoothingTargets by viewModel.dataSmoothingTargets.collectAsStateWithLifecycle()
+    // The chart's window and the reading's window, resolved once from the same switches.
+    // The chart is presentation; everything else on this screen is what the app is going
+    // to reason with, so it gets the window the notification and the alarms use.
+    val visualSmoothingMinutes = tk.glucodata.DataSmoothing.graphSmoothingMinutes(
+        smoothingMinutes = chartSmoothingMinutes,
+        targets = dataSmoothingTargets
+    )
+    val evaluationSmoothingMinutes = tk.glucodata.DataSmoothing.localSmoothingMinutes(
+        smoothingMinutes = chartSmoothingMinutes,
+        targets = dataSmoothingTargets
+    )
+    val visualCollapseMinutes = tk.glucodata.DataSmoothing.graphCollapseMinutes(chartSmoothingMinutes, dataSmoothingTargets)
+    val evaluationCollapseMinutes = tk.glucodata.DataSmoothing.localCollapseMinutes(chartSmoothingMinutes, dataSmoothingTargets)
+    val previewWindowMode by viewModel.previewWindowMode.collectAsStateWithLifecycle()
+    val journalEnabled by viewModel.journalEnabled.collectAsStateWithLifecycle()
+    val journalEiobDisplayEnabled by viewModel.journalEiobDisplayEnabled.collectAsStateWithLifecycle()
+    val journalQuickAddAlwaysNow by viewModel.journalQuickAddAlwaysNow.collectAsStateWithLifecycle()
+    val journalDashboardQuickAdd by viewModel.journalDashboardQuickAddButton.collectAsStateWithLifecycle()
+    // Restricted mode without journal entries: the journal still shows, adding and editing
+    // ask for full mode.
+    val restrictedMode by tk.glucodata.RestrictedMode.state.collectAsStateWithLifecycle()
+    val journalEditable = restrictedMode.canEditJournal
+    val fullModeGuard = tk.glucodata.ui.restricted.rememberFullModeGuard()
+    val journalGuard = tk.glucodata.ui.restricted.rememberRestrictedJournalGuard()
+    val glucoseRangeColorsDisplayEnabled by viewModel.glucoseValueRangeColorsEnabled.collectAsStateWithLifecycle()
+    val glucoseArrowForecastEnabled by viewModel.glucoseArrowForecastColorsEnabled.collectAsStateWithLifecycle()
+    val appChartRangeColorsEnabled by viewModel.glucoseAppChartRangeColorsEnabled.collectAsStateWithLifecycle()
+    val dashboardShowDelta by viewModel.dashboardShowDelta.collectAsStateWithLifecycle()
+    val dashboardRowsShowDelta by viewModel.dashboardRowsShowDelta.collectAsStateWithLifecycle()
+    val dashboardShowReadingAge by viewModel.dashboardShowReadingAge.collectAsStateWithLifecycle()
+    val deltaIntervalMinutes by viewModel.deltaIntervalMinutes.collectAsStateWithLifecycle()
+    val journalDoseCalculatorEnabled by viewModel.journalDoseCalculatorEnabled.collectAsStateWithLifecycle()
+    val stateDoseHintEnabled by viewModel.stateDoseHintEnabled.collectAsStateWithLifecycle()
+    val stateDoseHintHorizonMinutes by viewModel.stateDoseHintHorizonMinutes.collectAsStateWithLifecycle()
+    val stateDoseHintCorrectInRange by viewModel.stateDoseHintCorrectInRange.collectAsStateWithLifecycle()
+    val stateDoseHintProfileNoticeAck by viewModel.stateDoseHintProfileNoticeAck.collectAsStateWithLifecycle()
+    val predictionModelProfileSaved by viewModel.predictionModelProfileSaved.collectAsStateWithLifecycle()
+    val journalFoodMacrosEnabled by viewModel.journalFoodMacrosEnabled.collectAsStateWithLifecycle()
+    val journalFoodLibraryEnabled by viewModel.journalFoodLibraryEnabled.collectAsStateWithLifecycle()
+    val journalFoodOnlineEnabled by viewModel.journalFoodOnlineEnabled.collectAsStateWithLifecycle()
+    val predictiveSimulationEnabled by viewModel.predictiveSimulationEnabled.collectAsStateWithLifecycle()
+    val predictionTrendMomentumEnabled by viewModel.predictionTrendMomentumEnabled.collectAsStateWithLifecycle()
+    val predictionAdaptiveEnabled by viewModel.predictionAdaptiveEnabled.collectAsStateWithLifecycle()
+    val predictionCarbRatioGramsPerUnit by viewModel.predictionCarbRatioGramsPerUnit.collectAsStateWithLifecycle()
+    val predictionInsulinSensitivityMgDlPerUnit by viewModel.predictionInsulinSensitivityMgDlPerUnit.collectAsStateWithLifecycle()
+    val predictionModelProfile by viewModel.predictionModelProfile.collectAsStateWithLifecycle()
+    val predictionDoseTargetMgDl by viewModel.predictionDoseTargetMgDl.collectAsStateWithLifecycle()
+    val predictionCarbAbsorptionGramsPerHour by viewModel.predictionCarbAbsorptionGramsPerHour.collectAsStateWithLifecycle()
+    val predictionHorizonMinutes by viewModel.predictionHorizonMinutes.collectAsStateWithLifecycle()
+    val journalEntries by viewModel.journalEntries.collectAsStateWithLifecycle()
+    val journalTempBasals by viewModel.journalTempBasals.collectAsStateWithLifecycle()
+    val journalDashboardHiddenTypes by viewModel.journalDashboardHiddenTypes.collectAsStateWithLifecycle()
+    val journalInsulinPresets by viewModel.journalInsulinPresets.collectAsStateWithLifecycle()
+    val journalFoods by viewModel.journalFoods.collectAsStateWithLifecycle()
+    val sensorStatus by viewModel.sensorStatus.collectAsStateWithLifecycle()
+    val sensorProgress by viewModel.sensorProgress.collectAsStateWithLifecycle()
+    val viewMode by viewModel.viewMode.collectAsStateWithLifecycle()
+    val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
+    val activeSensorList by viewModel.activeSensorList.collectAsStateWithLifecycle()
+    val sensorSetupSkipped by viewModel.sensorSetupSkipped.collectAsStateWithLifecycle()
+    val hasSensorContext = sensorName.isNotBlank() || activeSensorList.isNotEmpty()
+    val sensorHoursRemaining by viewModel.sensorHoursRemaining.collectAsStateWithLifecycle()
+    val currentDay by viewModel.currentDay.collectAsStateWithLifecycle()
+    val predictionCalibrationRefresh by UiRefreshBus.revision.collectAsStateWithLifecycle(initialValue = 0L)
+    val calibrationRevision by tk.glucodata.data.calibration.CalibrationManager.revision.collectAsStateWithLifecycle()
+    val predictionHideInitial by tk.glucodata.data.calibration.CalibrationManager.hideInitialWhenCalibrated.collectAsStateWithLifecycle()
 
     // Initialize Calibration Manager
     LaunchedEffect(Unit) {
         tk.glucodata.data.calibration.CalibrationManager.init(context)
         tk.glucodata.data.calibration.CalibrationManager.loadCalibrations()
+        // Journal BG entries can arrive while the app is not running — a meter
+        // handing over its stored readings, a Nightscout pull — so the derived
+        // calibrations are re-paired once here rather than only on a live edit.
+        tk.glucodata.data.calibration.JournalCalibrationSync.onAppStart()
     }
+    // The alarm quiet window: a header chip while one runs, nothing otherwise.
+    val quietWindowUntilMs by viewModel.quietWindowUntilMs.collectAsStateWithLifecycle()
     // State for wizards (matching SensorScreen pattern)
     var showSibionicsWizard by remember { mutableStateOf(false) }
     var showLibreWizard by remember { mutableStateOf(false) }
@@ -390,31 +417,79 @@ fun DashboardScreen(
     var showMQWizard by remember { mutableStateOf(false) }
     var showAnytimeWizard by remember { mutableStateOf(false) }
     var showOttaiWizard by remember { mutableStateOf(false) }
+    var showMedtrumWizard by remember { mutableStateOf(false) }
+    // Restricted mode: the empty dashboard offers only the families that may be added, and
+    // a setup left open when the session locks again (or its family is dropped) closes.
+    val addableSensorTypes = restrictedMode.addableSensorTypes()
+    LaunchedEffect(addableSensorTypes) {
+        val allowed = addableSensorTypes ?: return@LaunchedEffect
+        if (tk.glucodata.ui.components.SensorType.SIBIONICS !in allowed) showSibionicsWizard = false
+        if (tk.glucodata.ui.components.SensorType.LIBRE !in allowed) showLibreWizard = false
+        if (tk.glucodata.ui.components.SensorType.DEXCOM !in allowed) showDexcomWizard = false
+        if (tk.glucodata.ui.components.SensorType.ACCUCHEK !in allowed) showAccuChekWizard = false
+        if (tk.glucodata.ui.components.SensorType.CARESENS_AIR !in allowed) showCareSensAirWizard = false
+        if (tk.glucodata.ui.components.SensorType.AIDEX !in allowed) showAiDexWizard = false
+        if (tk.glucodata.ui.components.SensorType.ICANHEALTH !in allowed) showICanHealthWizard = false
+        if (tk.glucodata.ui.components.SensorType.MQ !in allowed) showMQWizard = false
+        if (tk.glucodata.ui.components.SensorType.ANYTIME !in allowed) showAnytimeWizard = false
+        if (tk.glucodata.ui.components.SensorType.OTTAI !in allowed) showOttaiWizard = false
+        if (tk.glucodata.ui.components.SensorType.MEDTRUM !in allowed) showMedtrumWizard = false
+    }
     var journalEditorRequest by remember { mutableStateOf<JournalEditorRequest?>(null) }
     var journalActionTimestamp by rememberSaveable { mutableStateOf<Long?>(null) }
+    // Where the chart draws the tapped time's dot, for the journal menu to grow from.
+    val journalActionAnchor = remember { tk.glucodata.ui.ChartActionAnchor() }
     var journalActionSuggestedGlucoseMgDl by remember { mutableStateOf<Float?>(null) }
     var journalActionSuggestedAmountFraction by remember { mutableStateOf<Float?>(null) }
     var lastJournalType by rememberSaveable { mutableStateOf(JournalEntryType.INSULIN) }
     var journalNow by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var dashboardChartViewport by remember { mutableStateOf<ChartViewportSnapshot?>(null) }
-    var dashboardFabExpanded by rememberSaveable { mutableStateOf(false) }
+    // Not saveable: leaving the screen by any route closes the menu, as it did the popup.
+    var dashboardFabExpanded by remember { mutableStateOf(false) }
 
     val coroutineScope = rememberCoroutineScope()
     val journalPresetsById = remember(journalInsulinPresets) { journalInsulinPresets.associateBy { it.id } }
     val journalFoodsById = remember(journalFoods) { journalFoods.associateBy { it.id } }
-    val activeJournalPresets = remember(journalInsulinPresets) { journalInsulinPresets.filter { !it.isArchived } }
     // Mirror the History route: journal entries are time-bound, not
     // sensor-bound. Scoping them by the active sensor would silently hide
     // entries logged before a sensor swap.
     val scopedJournalEntries = remember(journalEnabled, journalEntries) {
         if (!journalEnabled) emptyList() else journalEntries
     }
-    val journalChartMarkers = remember(journalEnabled, scopedJournalEntries, journalPresetsById, journalFoodsById, unit, glucoseHistory) {
-        if (!journalEnabled || scopedJournalEntries.isEmpty()) {
+    // What the main screen draws: the types the journal settings leave shown, plus the AAPS
+    // temp basal icicles. Hiding is visual only — IOB, COB, the prediction and the dose
+    // hints below keep reading scopedJournalEntries, so a hidden bolus still counts.
+    val dashboardJournalEntries = remember(scopedJournalEntries, journalDashboardHiddenTypes) {
+        JournalDashboardVisibility.visible(scopedJournalEntries, journalDashboardHiddenTypes)
+    }
+    val dashboardTempBasals = remember(journalEnabled, journalTempBasals, journalDashboardHiddenTypes) {
+        if (!journalEnabled || JournalEntryType.TEMP_BASAL in journalDashboardHiddenTypes) {
             emptyList()
         } else {
-            buildJournalChartMarkers(scopedJournalEntries, journalPresetsById, unit, glucoseHistory, journalFoodsById)
+            journalTempBasals
         }
+    }
+    // Deliberately not keyed on glucoseHistory: the markers do not depend on it,
+    // and keying on it rebuilt the list — and so recomposed the chart — on every
+    // new reading, once a minute, for an identical result.
+    val journalRowMarkers = remember(journalEnabled, dashboardJournalEntries, journalPresetsById, journalFoodsById, unit) {
+        if (!journalEnabled || dashboardJournalEntries.isEmpty()) {
+            emptyList()
+        } else {
+            buildJournalChartMarkers(dashboardJournalEntries, journalPresetsById, unit, journalFoodsById)
+        }
+    }
+    // Temp basals pile up from AAPS every few minutes and are never pruned, so their
+    // markers are built off the main thread. The previous markers stay up meanwhile.
+    val tempBasalMarkers by produceState(initialValue = emptyList<JournalChartMarker>(), dashboardTempBasals, unit) {
+        value = if (dashboardTempBasals.isEmpty()) {
+            emptyList()
+        } else {
+            withContext(Dispatchers.Default) { buildJournalChartMarkers(dashboardTempBasals, emptyMap(), unit) }
+        }
+    }
+    val journalChartMarkers = remember(journalRowMarkers, tempBasalMarkers) {
+        if (tempBasalMarkers.isEmpty()) journalRowMarkers else journalRowMarkers + tempBasalMarkers
     }
     val localInsulinSummary = remember(journalEnabled, scopedJournalEntries, journalPresetsById, journalNow) {
         if (!journalEnabled || scopedJournalEntries.isEmpty()) {
@@ -423,12 +498,11 @@ fun DashboardScreen(
             JournalIobCalculator.buildActiveInsulinSummary(scopedJournalEntries, journalPresetsById, journalNow)
         }
     }
-    // A fresh devicestatus published by the followed uploader replaces the
-    // locally recomputed IOB/eIOB so both devices show the same numbers; the
-    // journalNow ticker re-evaluates the freshness window, so a stale
-    // document falls back to the local computation on its own.
-    val remoteInsulin = remember(journalEnabled, journalNow) {
-        if (journalEnabled) NightscoutFollowerDeviceStatus.fresh(journalNow) else null
+    // Clone and Nightscout resolve through one precedence policy shared with
+    // notifications and broadcasts. UiRefreshBus makes a received/cleared
+    // snapshot visible immediately; the ticker still retires stale state.
+    val remoteInsulin = remember(journalEnabled, journalNow, predictionCalibrationRefresh) {
+        if (journalEnabled) RemoteIobSnapshot.fresh(journalNow) else null
     }
     val activeInsulinSummary = remember(localInsulinSummary, remoteInsulin) {
         when {
@@ -442,6 +516,7 @@ fun DashboardScreen(
         }
     }
     val activeInsulinFromRemote = remoteInsulin != null && activeInsulinSummary != null
+    val activeCarbsGrams = if (journalEnabled) rememberJournalCob(journalNow, scopedJournalEntries) else null
     val predictionSettings = remember(
         predictiveSimulationEnabled,
         predictionTrendMomentumEnabled,
@@ -451,7 +526,8 @@ fun DashboardScreen(
         predictionCarbAbsorptionGramsPerHour,
         predictionHorizonMinutes,
         journalEnabled,
-        journalFoodMacrosEnabled
+        journalFoodMacrosEnabled,
+        predictionAdaptiveEnabled
     ) {
         PredictiveSimulationSettings(
             enabled = predictiveSimulationEnabled,
@@ -461,98 +537,170 @@ fun DashboardScreen(
             insulinSensitivityMgDlPerUnit = predictionInsulinSensitivityMgDlPerUnit,
             carbAbsorptionGramsPerHour = predictionCarbAbsorptionGramsPerHour,
             foodMacrosEnabled = journalEnabled && journalFoodMacrosEnabled,
-            modelProfile = predictionModelProfile
+            modelProfile = predictionModelProfile,
+            adaptive = predictionAdaptiveEnabled
         )
     }
     val consumerHistory = remember(
         glucoseHistory,
-        visualSmoothingMinutes,
-        dataSmoothingGraphOnly,
-        dataSmoothingCollapseChunks
+        evaluationSmoothingMinutes,
+        evaluationCollapseMinutes
     ) {
         buildSmoothedConsumerHistory(
             points = glucoseHistory,
-            smoothingMinutes = visualSmoothingMinutes,
-            smoothOnlyGraph = dataSmoothingGraphOnly,
-            collapseChunks = dataSmoothingCollapseChunks
+            evaluationSmoothingMinutes = evaluationSmoothingMinutes,
+            evaluationCollapseMinutes = evaluationCollapseMinutes
         )
     }
-    val predictionSeries = remember(
+    // The peers' counterpart of [consumerHistory]: what the reading rows pair with the
+    // main value and what each peer's forecast extends. The chart keeps the unsmoothed
+    // [multiSensorDisplay] and applies its own window, as it does for the main line.
+    val consumerPeerDisplay = remember(multiSensorDisplay, evaluationSmoothingMinutes) {
+        buildSmoothedPeerReadings(multiSensorDisplay, evaluationSmoothingMinutes)
+    }
+    // Read off the current state, not off the far end of the forecast: the hint answers
+    // "what does the value need right now", which is a question the last point of a curve
+    // several hours out cannot answer.
+    val stateDoseHintEvaluation = remember(
+        stateDoseHintEnabled,
+        stateDoseHintHorizonMinutes,
+        stateDoseHintCorrectInRange,
         journalEnabled,
-        predictionSettings,
         consumerHistory,
-        viewMode,
-        predictionCalibrationRefresh,
-        scopedJournalEntries,
-        journalPresetsById,
+        activeInsulinSummary,
         unit,
-        targetLow,
-        targetHigh
-    ) {
-        buildPredictionSeriesForChart(
-            points = consumerHistory,
-            journalEntries = if (journalEnabled) scopedJournalEntries else emptyList(),
-            insulinPresetsById = journalPresetsById,
-            unit = unit,
-            targetLow = targetLow,
-            targetHigh = targetHigh,
-            viewMode = viewMode,
-            settings = predictionSettings
-        )
-    }
-    val forecastDoseRecommendation: ForecastDoseRecommendation? = remember(
-        journalDoseCalculatorEnabled,
-        predictionSeries,
-        viewMode,
-        unit,
-        targetLow,
+        targetHigh,
         predictionDoseTargetMgDl,
         predictionSettings,
         journalNow
     ) {
-        if (!journalDoseCalculatorEnabled) {
-            null
+        val summary = activeInsulinSummary
+        if (!stateDoseHintEnabled || !journalEnabled) {
+            StateDoseHintEvaluation.Complete(null, 0L, null)
         } else {
-            val primarySeries = predictionSeries.lastOrNull {
-                it.kind == GlucosePredictionSeriesKind.CALIBRATED
-            } ?: predictionSeries.firstOrNull {
-                it.kind == if (viewMode == 1 || viewMode == 3) {
-                    GlucosePredictionSeriesKind.RAW
-                } else {
-                    GlucosePredictionSeriesKind.AUTO
+            StateDoseHintCalculator.evaluate(
+                history = consumerHistory,
+                unit = unit,
+                targetHighDisplay = targetHigh,
+                doseTargetMgDl = predictionDoseTargetMgDl,
+                iobUnits = summary?.iobUnits,
+                parameters = predictionSettings.modelParametersAt(journalNow),
+                horizonMinutes = stateDoseHintHorizonMinutes,
+                correctInRange = stateDoseHintCorrectInRange,
+                nowMillis = journalNow,
+                maxReadingAgeMillis = Notify.glucosetimeout
+            )
+        }
+    }
+    var retainedDoseHint by remember { mutableStateOf<StateDoseHintDisplaySnapshot?>(null) }
+    val canRetainDoseHint = stateDoseHintEvaluation is StateDoseHintEvaluation.Incomplete &&
+        StateDoseHintContinuity.canRetain(
+            previous = retainedDoseHint,
+            incomplete = stateDoseHintEvaluation,
+            nowMillis = journalNow,
+            maxReadingAgeMillis = Notify.glucosetimeout
+        )
+    val stateDoseHint: StateDoseHint? = when (val evaluation = stateDoseHintEvaluation) {
+        is StateDoseHintEvaluation.Complete -> evaluation.hint
+        is StateDoseHintEvaluation.Incomplete -> retainedDoseHint?.hint.takeIf { canRetainDoseHint }
+    }
+    LaunchedEffect(stateDoseHintEvaluation, canRetainDoseHint) {
+        when (val evaluation = stateDoseHintEvaluation) {
+            is StateDoseHintEvaluation.Complete -> {
+                retainedDoseHint = evaluation.hint?.let { hint ->
+                    StateDoseHintDisplaySnapshot(
+                        hint = hint,
+                        latestTimestamp = evaluation.latestTimestamp,
+                        sensorSerial = evaluation.sensorSerial
+                    )
                 }
-            } ?: predictionSeries.firstOrNull()
-            primarySeries?.let {
-                calculateForecastDoseRecommendation(
-                    predictionPoints = it.points,
-                    unit = unit,
-                    targetLow = targetLow,
-                    doseTargetMgDl = predictionDoseTargetMgDl,
-                    settings = predictionSettings,
-                    nowMillis = journalNow,
-                    maxBaselineAgeMillis = Notify.glucosetimeout
-                )
+            }
+            is StateDoseHintEvaluation.Incomplete -> {
+                if (!canRetainDoseHint) {
+                    retainedDoseHint = null
+                } else {
+                    android.util.Log.d(
+                        "StateDoseHint",
+                        "Holding previous hint during incomplete history snapshot"
+                    )
+                    delay(StateDoseHintContinuity.INCOMPLETE_HOLD_MILLIS)
+                    retainedDoseHint = null
+                }
             }
         }
     }
-    // Per-peer prediction series so the simulation extends every drawn line,
-    // not just the primary. Same journal/settings (same person), each peer's
-    // own points + view mode.
-    val peerPredictionSeries = remember(
-        multiSensorDisplay,
+    val predictionSeries = remember(
+        hasSensorContext,
         journalEnabled,
         predictionSettings,
-        predictionCalibrationRefresh,
+        consumerHistory,
+        viewMode,
+        calibrationRevision,
+        predictionHideInitial,
         scopedJournalEntries,
         journalPresetsById,
         unit,
         targetLow,
         targetHigh
     ) {
-        if (multiSensorDisplay.isEmpty || !predictionSettings.enabled) {
+        // A forecast continues a sensor's readings, so with none connected there is nothing
+        // for it to continue.
+        if (!hasSensorContext) {
+            emptyList()
+        } else {
+            buildPredictionSeriesForChart(
+                points = consumerHistory,
+                journalEntries = if (journalEnabled) scopedJournalEntries else emptyList(),
+                insulinPresetsById = journalPresetsById,
+                unit = unit,
+                targetLow = targetLow,
+                targetHigh = targetHigh,
+                viewMode = viewMode,
+                settings = predictionSettings
+            )
+        }
+    }
+    val stateDoseHintProfileNoticeDue = StateDoseHintCalculator.profileNoticeDue(
+        hintPresent = stateDoseHint != null,
+        modelProfileSaved = predictionModelProfileSaved,
+        noticeAcknowledged = stateDoseHintProfileNoticeAck
+    )
+    // Per-peer prediction series so the simulation extends every drawn line,
+    // not just the primary. Same journal/settings (same person), each peer's
+    // own points + view mode.
+    val peerPredictionSeries = remember(
+        consumerPeerDisplay,
+        journalEnabled,
+        predictionSettings,
+        calibrationRevision,
+        predictionHideInitial,
+        scopedJournalEntries,
+        journalPresetsById,
+        unit,
+        targetLow,
+        targetHigh
+    ) {
+        if (consumerPeerDisplay.isEmpty || !predictionSettings.enabled) {
             emptyMap()
         } else {
-            multiSensorDisplay.series.associate { peer ->
+            // Only series that are still running get a prediction.
+            //
+            // A prediction extends a line forward from its last point, so a
+            // series that stopped in the past projects a curve out of the middle
+            // of the chart — a simulation of a future that has already happened.
+            // Any retired sensor could do this; what made it routine is the
+            // historical fragment drawn for a swapped-in main sensor, which by
+            // construction ends at the grace-window boundary, so the leftover
+            // curves appeared exactly an hour back every time.
+            //
+            // The chart's own gap rule is the freshness test: a series whose
+            // last point is further behind than the chart would bridge is not
+            // producing readings, and nothing should be extrapolated from it.
+            val predictionFreshnessCutoff =
+                System.currentTimeMillis() - tk.glucodata.GlucoseChartGap.THRESHOLD_MS
+            consumerPeerDisplay.series.filter { peer ->
+                (peer.points.lastOrNull()?.timestamp ?: 0L) >= predictionFreshnessCutoff
+            }.associate { peer ->
                 peer.sensorId to buildPredictionSeriesForChart(
                     points = peer.points,
                     journalEntries = if (journalEnabled) scopedJournalEntries else emptyList(),
@@ -582,6 +730,7 @@ fun DashboardScreen(
         }
     }
     fun showJournalAction(suggestion: ChartTimelineTapSuggestion) {
+        if (!journalEditable) return
         if (journalActionTimestamp != null && !suggestion.forceMenu) {
             clearJournalAction(withHaptic = true)
             return
@@ -603,13 +752,30 @@ fun DashboardScreen(
             journalEditorRequest = null
         }
     }
+    // Every way into the editor (markers, rows, menus) sets journalEditorRequest. Opened
+    // while the journal is closed, it says full mode is in Settings; an editor left open when
+    // the session locks again just closes, without a message.
+    var journalWasEditable by remember { mutableStateOf(journalEditable) }
+    LaunchedEffect(journalEditorRequest, journalEditable) {
+        val justClosed = journalWasEditable && !journalEditable
+        journalWasEditable = journalEditable
+        if (!journalEditable) clearJournalAction()
+        val request = journalEditorRequest
+        if (request != null && !journalEditable) {
+            journalEditorRequest = null
+            if (!justClosed) fullModeGuard { journalEditorRequest = request }
+        }
+    }
 
-    LaunchedEffect(journalEnabled) {
-        journalNow = System.currentTimeMillis()
-        if (!journalEnabled) return@LaunchedEffect
-        while (true) {
-            delay(30_000L)
+    LaunchedEffect(journalEnabled, lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             journalNow = System.currentTimeMillis()
+            if (journalEnabled) {
+                while (true) {
+                    delay(30_000L)
+                    journalNow = System.currentTimeMillis()
+                }
+            }
         }
     }
 
@@ -624,8 +790,8 @@ fun DashboardScreen(
     ) { uri ->
         if (uri != null) {
             coroutineScope.launch {
-                when {
-                    tk.glucodata.data.ExportPackageExporter.isExportPackage(context, uri) -> {
+                when (tk.glucodata.data.ExportPackageExporter.detectImportFileType(context, uri)) {
+                    tk.glucodata.data.ExportPackageExporter.ImportFileType.EXPORT_PACKAGE -> {
                         tk.glucodata.data.ExportPackageExporter.importHistoryFromPackage(context, uri)
                             .onSuccess { outcome ->
                                 if (outcome == null || outcome.readings == 0) {
@@ -633,23 +799,23 @@ fun DashboardScreen(
                                     toast(context.getString(R.string.import_no_glucose))
                                 } else {
                                     toast(context.getString(R.string.imported_readings_count, outcome.readings))
-                                    viewModel.onHistoryImported(outcome.displaySerial)
+                                    viewModel.onHistoryImported()
                                 }
                             }
                             .onFailure { throwable ->
                                 toast(context.getString(R.string.import_failed_with_error, throwable.localizedMessage ?: ""))
                             }
                     }
-                    tk.glucodata.data.SettingsExporter.isSettingsExport(context, uri) -> {
+                    tk.glucodata.data.ExportPackageExporter.ImportFileType.SETTINGS -> {
                         // A valid JugglucoNG settings export contains no glucose data
                         toast(context.getString(R.string.import_no_glucose))
                     }
-                    else -> {
+                    tk.glucodata.data.ExportPackageExporter.ImportFileType.OTHER -> {
                         val result = tk.glucodata.data.HistoryExporter.importFromCsv(context, uri)
                         when {
                             result.success && result.successCount > 0 -> {
                                 toast(context.getString(R.string.imported_readings_count, result.successCount))
-                                viewModel.onHistoryImported(tk.glucodata.data.HistoryRepository.IMPORTED_SENSOR_SERIAL)
+                                viewModel.onHistoryImported()
                             }
                             result.success -> toast(context.getString(R.string.import_no_glucose))
                             // Say what was wrong with the file — a bare
@@ -729,6 +895,19 @@ fun DashboardScreen(
         return
     }
 
+    // Medtrum EasySense Setup Wizard
+    if (showMedtrumWizard) {
+        tk.glucodata.ui.setup.MedtrumSetupWizard(
+            onDismiss = { showMedtrumWizard = false },
+            onNavigateToReadiness = onNavigateToReadiness,
+            onComplete = {
+                showMedtrumWizard = false
+                viewModel.refreshData()
+            }
+        )
+        return
+    }
+
     // AiDex Setup Wizard
     if (showAiDexWizard) {
         tk.glucodata.ui.setup.AiDexSetupWizard(
@@ -781,6 +960,7 @@ fun DashboardScreen(
         return
     }
 
+
     // Ottai Setup Wizard
     if (showOttaiWizard) {
         tk.glucodata.ui.setup.OttaiSetupWizard(
@@ -793,15 +973,18 @@ fun DashboardScreen(
         return
     }
 
-    journalEditorRequest?.let { request ->
+    journalEditorRequest?.takeIf { journalEditable }?.let { request ->
         JournalEntrySheet(
             unit = unit,
             selectedTimestamp = request.timestamp,
             suggestedGlucoseMgDl = request.suggestedGlucoseMgDl,
             suggestedChartAnchorGlucoseMgDl = request.suggestedChartAnchorGlucoseMgDl,
             suggestedAmountFraction = request.suggestedAmountFraction,
-            insulinPresets = if (request.existingEntry != null) journalInsulinPresets else activeJournalPresets,
-            foods = if (journalFoodLibraryEnabled) journalFoods else emptyList(),
+            suggestedDose = stateDoseHint,
+            insulinPresets = journalInsulinPresets,
+            foods = journalFoods,
+            foodLibraryEnabled = journalFoodLibraryEnabled,
+            foodOnlineEnabled = journalFoodOnlineEnabled,
             foodMacrosEnabled = journalFoodMacrosEnabled,
             doseJournalEntries = scopedJournalEntries,
             doseProfile = JournalDoseProfile(
@@ -816,33 +999,35 @@ fun DashboardScreen(
             existingEntry = request.existingEntry,
             onDismiss = { journalEditorRequest = null },
             onSave = { input ->
-                viewModel.saveJournalEntry(input)
-                lastJournalType = input.type
-                journalEditorRequest = null
-                clearJournalAction()
+                journalGuard.save(request.existingEntry, listOf(input.type)) {
+                    viewModel.saveJournalEntry(input)
+                    lastJournalType = input.type
+                    journalEditorRequest = null
+                    clearJournalAction()
+                }
             },
             onSaveEntries = { inputs ->
-                inputs.forEach(viewModel::saveJournalEntry)
-                inputs.firstOrNull()?.let { lastJournalType = it.type }
-                journalEditorRequest = null
-                clearJournalAction()
+                journalGuard.save(request.existingEntry, inputs.map { it.type }) {
+                    inputs.forEach(viewModel::saveJournalEntry)
+                    inputs.firstOrNull()?.let { lastJournalType = it.type }
+                    journalEditorRequest = null
+                    clearJournalAction()
+                }
             },
-            onSaveFood = viewModel::saveJournalFood,
             onDelete = { entryId ->
-                viewModel.deleteJournalEntry(entryId)
-                journalEditorRequest = null
-                clearJournalAction()
+                journalGuard.delete {
+                    viewModel.deleteJournalEntry(entryId)
+                    journalEditorRequest = null
+                    clearJournalAction()
+                }
             },
             sensorSerialProvider = { sensorName.ifBlank { null } }
         )
     }
 
-    // Snackbar state for undo actions
-    val snackbarHostState = remember { androidx.compose.material3.SnackbarHostState() }
-
+    // Undo snackbars are shown from the app root (UndoSnackbar), above the navigation bar.
     Scaffold(
-        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top),
-        snackbarHost = { androidx.compose.material3.SnackbarHost(snackbarHostState) }
+        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Top)
         // FAB removed - empty state now has inline cards
     ) { padding ->
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -855,8 +1040,7 @@ fun DashboardScreen(
                     if (tail.timestamp >= previous.timestamp) tail else glucoseHistory.maxByOrNull { it.timestamp }
                 }
             }
-            val refreshRevision by UiRefreshBus.revision.collectAsState(initial = 0L)
-            val hasSensorContext = sensorName.isNotBlank() || activeSensorList.isNotEmpty() || sensorStatus.isNotBlank()
+            val refreshRevision by UiRefreshBus.revision.collectAsStateWithLifecycle(initialValue = 0L)
             val dashboardCurrentSnapshot = remember(
                 refreshRevision,
                 sensorName,
@@ -873,12 +1057,15 @@ fun DashboardScreen(
                 initialValue = System.currentTimeMillis(),
                 key1 = hasSensorContext,
                 key2 = dashboardCurrentSnapshot?.timeMillis,
-                key3 = latestPoint?.timestamp
+                key3 = lifecycleOwner
             ) {
                 if (!hasSensorContext) return@produceState
-                while (true) {
-                    delay(15_000L)
+                lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     value = System.currentTimeMillis()
+                    while (true) {
+                        delay(15_000L)
+                        value = System.currentTimeMillis()
+                    }
                 }
             }
             val dashboardDataState = remember(
@@ -944,6 +1131,7 @@ fun DashboardScreen(
             }
             val dashboardListTopPadding = 16.dp
             val dashboardItemSpacing = 12.dp
+            val voiceReadingsStatus = rememberVoiceReadingsStatus()
             val readingsTopSpacing = 0.dp
             val collapsedChartHorizontalPadding = contentHorizontalPadding
             val defaultVisibleReadingRows = when (adaptiveMetrics.layoutDensity) {
@@ -963,12 +1151,16 @@ fun DashboardScreen(
             }
             val density = LocalDensity.current
             var measuredHeaderHeightPx by rememberSaveable { mutableIntStateOf(0) }
-            var measuredReadingRowHeightPx by rememberSaveable { mutableIntStateOf(0) }
+            var measuredReadingBaselineHeightPx by rememberSaveable { mutableIntStateOf(0) }
             val measuredHeaderHeight = with(density) {
                 if (measuredHeaderHeightPx > 0) measuredHeaderHeightPx.toDp() else heroFallbackHeight
             }
-            val measuredReadingRowHeight = with(density) {
-                if (measuredReadingRowHeightPx > 0) measuredReadingRowHeightPx.toDp() else fallbackReadingRowHeight
+            val measuredReadingBaselineHeight = with(density) {
+                if (measuredReadingBaselineHeightPx > 0) {
+                    measuredReadingBaselineHeightPx.toDp()
+                } else {
+                    fallbackReadingRowHeight
+                }
             }
 
             // --- GESTURE-CONTROLLED CHART EXPANSION (Nested Scroll) ---
@@ -986,28 +1178,35 @@ fun DashboardScreen(
                     dashboardItemSpacing +
                     readingsTopSpacing
             }
-            val fullscreenChartItemHeight = remember(viewportHeight, chartViewportReserve) {
+            // Everything below the reserved header, which the row budgets are counted from.
+            val chartViewportHeight = remember(viewportHeight, chartViewportReserve) {
                 (viewportHeight - chartViewportReserve).coerceAtLeast(0.dp)
+            }
+            // Fully expanded still leaves the list's spacing under the range picker, the
+            // same gap it has above the pinned stats, rather than running into the bottom.
+            val fullscreenChartItemHeight = remember(chartViewportHeight, dashboardItemSpacing) {
+                (chartViewportHeight - dashboardItemSpacing).coerceAtLeast(0.dp)
             }
             val boundedFullscreenChartItemHeight = fullscreenChartItemHeight.coerceAtLeast(0.dp)
             val middleChartItemHeight = remember(
+                chartViewportHeight,
                 boundedFullscreenChartItemHeight,
-                measuredReadingRowHeight,
+                measuredReadingBaselineHeight,
                 middleVisibleReadingRows
             ) {
-                (boundedFullscreenChartItemHeight - (measuredReadingRowHeight * middleVisibleReadingRows))
+                (chartViewportHeight - (measuredReadingBaselineHeight * middleVisibleReadingRows))
                     .coerceIn(0.dp, boundedFullscreenChartItemHeight)
             }
             val boundedMiddleChartItemHeight = middleChartItemHeight
                 .coerceAtLeast(0.dp)
                 .coerceAtMost(boundedFullscreenChartItemHeight)
             val collapsedChartItemHeight = remember(
-                boundedFullscreenChartItemHeight,
+                chartViewportHeight,
                 boundedMiddleChartItemHeight,
-                measuredReadingRowHeight,
+                measuredReadingBaselineHeight,
                 defaultVisibleReadingRows
             ) {
-                (boundedFullscreenChartItemHeight - (measuredReadingRowHeight * defaultVisibleReadingRows))
+                (chartViewportHeight - (measuredReadingBaselineHeight * defaultVisibleReadingRows))
                     .coerceIn(0.dp, boundedMiddleChartItemHeight)
             }
             val boundedCollapsedChartItemHeight = collapsedChartItemHeight
@@ -1019,12 +1218,16 @@ fun DashboardScreen(
             val maxChartBoostPx = with(density) { maxChartBoostDp.toPx() }
 
             val chartBoostState = rememberSaveable { mutableFloatStateOf(0f) }
+            val chartExpansionGestureGate = remember { DashboardChartExpansionGestureGate() }
 
             val scope = rememberCoroutineScope()
 
             val nestedScrollConnection = remember(maxChartBoostPx, middleChartBoostPx, listState) {
                 object : NestedScrollConnection {
                     override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                        if (source == NestedScrollSource.UserInput) {
+                            chartExpansionGestureGate.onDirectScrollDelta(available.y)
+                        }
                         // Dragging UP (scroll delta < 0): Shrink chart first.
                         // 100% absorption means chart shrinks EXACTLY as finger moves, keeping top fixed.
                         // Once boost hits 0, remainders pass to the list for uninterrupted scrolling.
@@ -1047,6 +1250,9 @@ fun DashboardScreen(
                         // Removing artificial damping so it feels completely free, not restrictive or jiggly.
                         val currentBoostPx = chartBoostState.floatValue * maxChartBoostPx
                         if (
+                            chartExpansionGestureGate.allowsExpansion(
+                                directUserInput = source == NestedScrollSource.UserInput
+                            ) &&
                             available.y > 0 &&
                             maxChartBoostPx > 0f &&
                             listState.firstVisibleItemIndex == 0 &&
@@ -1176,33 +1382,89 @@ fun DashboardScreen(
             val recentReadingsTrendHistory = remember(consumerHistory) {
                 buildTrendHistory(consumerHistory)
             }
-            val recentReadingPeers = remember(recentReadings, multiSensorDisplay) {
-                recentReadings.map { reading -> multiSensorDisplay.peersAt(reading.timestamp) }
+            val recentReadingPeers = remember(recentReadings, consumerPeerDisplay) {
+                recentReadings.map { reading -> consumerPeerDisplay.peersAt(reading.timestamp) }
             }
             // Per-row Δ: the hero's delta computation anchored at each row's
             // timestamp — over the same unsmoothed history the hero reads, so the
             // newest row and the hero can never disagree.
-            val recentReadingDeltaTexts = remember(
-                dashboardRowsShowDelta, recentReadings, glucoseHistory, unit, deltaIntervalMinutes
+            // The rows' movement is read once and used twice: the Δ text, and the rate the
+            // row's arrow turns by. Only where the number is actually shown, though: with the
+            // column off there is nothing for the arrow to contradict, and rebasing it anyway
+            // would let a display setting quietly decide what an arrow means.
+            //
+            // Over [consumerHistory], which is the reading as the app reasons with it. Read
+            // from the stored series instead, this Δ was the one number on the screen that
+            // ignored the smoothing setting, so the row could state a fall the notification
+            // and the delta alarms — computed from the smoothed reading — did not agree with.
+            val recentReadingDeltas = remember(
+                dashboardRowsShowDelta, recentReadings, consumerHistory, unit, deltaIntervalMinutes, viewMode
             ) {
                 if (dashboardRowsShowDelta) {
-                    readingDeltaTexts(
+                    readingDeltas(
                         recentReadings.map { it.timestamp },
-                        glucoseHistory,
+                        consumerHistory,
                         tk.glucodata.ui.util.GlucoseFormatter.isMmol(unit),
-                        deltaIntervalMinutes
+                        deltaIntervalMinutes,
+                        useRaw = viewMode == 1 || viewMode == 3
                     )
                 } else {
                     emptyList()
                 }
             }
-            val peerSeriesById = remember(multiSensorDisplay) {
-                multiSensorDisplay.series.associateBy { it.sensorId }
+            val recentReadingDeltaTexts = remember(recentReadingDeltas) {
+                recentReadingDeltas.map { it?.text }
             }
-            val recentReadingJournalEntries = remember(recentReadings, scopedJournalEntries) {
-                groupJournalEntriesByReading(recentReadings, scopedJournalEntries)
+            // The row's peer arrows regress over these points, so they read the same
+            // smoothed series as the peer values beside them.
+            val peerSeriesById = remember(consumerPeerDisplay) {
+                consumerPeerDisplay.series.associateBy { it.sensorId }
             }
-            val hasVisibleReadingContent = dashboardDataState.isFresh || recentReadings.isNotEmpty()
+            val recentReadingJournalEntries = remember(recentReadings, consumerHistory, dashboardJournalEntries) {
+                groupJournalEntriesByReading(recentReadings, dashboardJournalEntries, history = consumerHistory)
+            }
+            val journalOnlyRows = remember(recentReadings, recentReadingJournalEntries, dashboardJournalEntries) {
+                journalRowsAfterReadings(
+                    entries = dashboardJournalEntries,
+                    readingEntries = recentReadingJournalEntries,
+                    newestReadingMillis = recentReadings.maxOfOrNull { it.timestamp }
+                )
+            }
+            val journalOnlyRowsContent: (@Composable () -> Unit)? = if (journalOnlyRows.isEmpty()) {
+                null
+            } else {
+                {
+                    // One past the end while readings follow, so the last of these draws the
+                    // divider above them.
+                    val rowCount = journalOnlyRows.size + if (recentReadings.isEmpty()) 0 else 1
+                    journalOnlyRows.forEachIndexed { index, row ->
+                        key(row.timestamp) {
+                            JournalTimelineRow(
+                                timestamp = row.timestamp,
+                                unit = unit,
+                                journalEntries = row.entries,
+                                journalPresetsById = journalPresetsById,
+                                journalFoodsById = journalFoodsById,
+                                onJournalEntryClick = { entry ->
+                                    lastJournalType = entry.type
+                                    clearJournalAction()
+                                    journalEditorRequest = JournalEditorRequest(entry.type, entry.timestamp, entry)
+                                },
+                                onAddJournalEntry = {
+                                    clearJournalAction()
+                                    journalEditorRequest = JournalEditorRequest(lastJournalType, row.timestamp)
+                                },
+                                index = index,
+                                totalCount = rowCount,
+                                reserveValueSlot = false
+                            )
+                        }
+                    }
+                }
+            }
+            // Calibrating needs a sensor, whatever history is still on screen.
+            val hasVisibleReadingContent = hasSensorContext &&
+                (dashboardDataState.isFresh || recentReadings.isNotEmpty())
 
             val triggerCalibrationIfEnabled: (CalibrationSheetState) -> Unit = { state ->
                 val targetSensorId = when (state) {
@@ -1233,22 +1495,13 @@ fun DashboardScreen(
                 predictionCalibrationRefresh,
                 calibrationRevision
             ) {
-                if (latestPoint != null &&
-                    !tk.glucodata.data.calibration.CalibrationManager.shouldOverwriteSensorValues() &&
-                    tk.glucodata.data.calibration.CalibrationManager.hasActiveCalibration(isRawModeHero, calibrationSensorId)
-                ) {
-                    val baseValue = if (isRawModeHero) latestPoint.rawValue else latestPoint.value
-                    if (baseValue.isFinite() && baseValue > 0.1f) {
-                        tk.glucodata.data.calibration.CalibrationManager.getCalibratedValue(
-                            baseValue,
-                            latestPoint.timestamp,
-                            isRawModeHero,
-                            sensorIdOverride = calibrationSensorId
-                        )
-                    } else {
-                        null
-                    }
-                } else null
+                latestPoint?.let { point ->
+                    SealedGlucoseValue.calibratedFor(
+                        point = point,
+                        isRawMode = isRawModeHero,
+                        sensorId = calibrationSensorId
+                    )
+                }
             }
 
         // --- LAYOUT LOGIC ---
@@ -1256,8 +1509,11 @@ fun DashboardScreen(
         // Empty state check
             if (isLoading) {
             Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))
-            } else if (glucoseHistory.isEmpty() && !hasSensorContext) {
+            } else if (glucoseHistory.isEmpty() && !hasSensorContext && !sensorSetupSkipped) {
             tk.glucodata.ui.components.DashboardEmptyState(
+                allowedTypes = addableSensorTypes,
+                // It turns the journal on, which a restricted phone may have closed.
+                onContinueWithoutSensor = if (restrictedMode.canEditJournal) viewModel::skipSensorSetup else null,
                 onSensorSelected = { type ->
                     when (type) {
                         tk.glucodata.ui.components.SensorType.SIBIONICS -> showSibionicsWizard = true
@@ -1268,21 +1524,27 @@ fun DashboardScreen(
                     tk.glucodata.ui.components.SensorType.AIDEX -> showAiDexWizard = true
                     tk.glucodata.ui.components.SensorType.ICANHEALTH -> showICanHealthWizard = true
                     tk.glucodata.ui.components.SensorType.MQ -> showMQWizard = true
-                    tk.glucodata.ui.components.SensorType.ANYTIME -> showAnytimeWizard = true
-                    tk.glucodata.ui.components.SensorType.OTTAI -> showOttaiWizard = true
-                    tk.glucodata.ui.components.SensorType.NIGHTSCOUT -> { /* navigate via outer handler */ }
+                        tk.glucodata.ui.components.SensorType.ANYTIME -> showAnytimeWizard = true
+                        tk.glucodata.ui.components.SensorType.OTTAI -> showOttaiWizard = true
+                        tk.glucodata.ui.components.SensorType.MEDTRUM -> showMedtrumWizard = true
+                        tk.glucodata.ui.components.SensorType.NIGHTSCOUT -> { /* navigate via outer handler */ }
                 }
             },
-                onImportHistory = {
+                // Importing writes history, which needs full mode like the settings import.
+                onImportHistory = if (restrictedMode.locked) null else {
+                    {
                     importLauncher.launch(
                         arrayOf(
                             "application/json",
+                            "application/gzip",
+                            "application/zstd",
                             "text/csv",
                             "text/comma-separated-values",
                             "text/tab-separated-values",
                             "*/*"
                         )
                     )
+                    }
                 },
                 modifier = Modifier
                     .padding(padding),
@@ -1292,6 +1554,13 @@ fun DashboardScreen(
                         DashboardAppUpdateBanner(
                             modifier = Modifier.padding(top = 12.dp),
                             onOpenAppUpdates = onNavigateToAppUpdates
+                        )
+                    }
+                    if (stateDoseHintProfileNoticeDue) {
+                        StateDoseHintProfileBanner(
+                            modifier = Modifier.padding(top = 12.dp),
+                            onAcknowledge = { viewModel.acknowledgeStateDoseHintProfileNotice() },
+                            onOpenModelProfile = onNavigateToPredictionModelProfile
                         )
                     }
                 }
@@ -1312,59 +1581,68 @@ fun DashboardScreen(
                     contentPadding = PaddingValues(top = 16.dp, bottom = 16.dp)
                 ) {
                      item {
-                        DashboardCombinedHeader(
-                            currentGlucose = currentGlucose,
-                            currentRate = currentRate,
-                            viewMode = viewMode,
-                            latestPoint = latestPoint,
-                            sensorName = sensorName,
-                            daysRemaining = daysRemaining,
-                            activeSensors = activeSensorList,
-                            sensorStatus = sensorStatus,
-                            sensorProgress = sensorProgress,
-                            sensorHoursRemaining = sensorHoursRemaining,
-                            currentDay = currentDay,
-                            history = glucoseHistory, // Trend must see measured data: visual smoothing
-                            // reshapes the recent slope, and the notification/broadcast
-                            // arrow computes from unsmoothed history
-                            calibratedValue = calibratedValue,
-                            currentSnapshot = dashboardCurrentSnapshot,
-                            dataState = dashboardDataState,
-                            peerReadings = peerCurrentReadings,
-                            onPeerReadingClick = { viewModel.promoteSensorToPrimary(it) },
-                            isMmol = tk.glucodata.ui.util.GlucoseFormatter.isMmol(unit),
-                            targetLow = targetLow,
-                            targetHigh = targetHigh,
-                            veryLowThreshold = veryLowThreshold,
-                            veryHighThreshold = veryHighThreshold,
-                            valueRangeColorsEnabled = glucoseRangeColorsDisplayEnabled,
-                            showDelta = dashboardShowDelta,
-                            deltaIntervalMinutes = deltaIntervalMinutes,
-                            arrowForecastColorsEnabled = glucoseArrowForecastEnabled,
-                            onHeroClick = {
-                                val autoVal = latestPoint?.value ?: tk.glucodata.GlucoseValueParser.parseFirstOrZero(currentGlucose)
-                                val rawVal = latestPoint?.rawValue ?: autoVal
-                                triggerCalibrationIfEnabled(
-                                    CalibrationSheetState.New(
-                                        autoVal,
-                                        rawVal,
-                                        latestPoint?.timestamp ?: System.currentTimeMillis(),
-                                        latestPoint?.sensorSerial?.takeIf { it.isNotBlank() } ?: sensorName
+                        FontScaleCap {
+                            DashboardCombinedHeader(
+                                currentGlucose = currentGlucose,
+                                currentRate = currentRate,
+                                viewMode = viewMode,
+                                latestPoint = latestPoint,
+                                sensorName = sensorName,
+                                daysRemaining = daysRemaining,
+                                activeSensors = activeSensorList,
+                                sensorStatus = sensorStatus,
+                                sensorProgress = sensorProgress,
+                                sensorHoursRemaining = sensorHoursRemaining,
+                                currentDay = currentDay,
+                                history = glucoseHistory, // Trend must see measured data: visual smoothing
+                                // reshapes the recent slope, and the notification/broadcast
+                                // arrow computes from unsmoothed history
+                                calibratedValue = calibratedValue,
+                                currentSnapshot = dashboardCurrentSnapshot,
+                                dataState = dashboardDataState,
+                                peerReadings = peerCurrentReadings,
+                                onPeerReadingClick = { viewModel.promoteSensorToPrimary(it) },
+                                isMmol = tk.glucodata.ui.util.GlucoseFormatter.isMmol(unit),
+                                targetLow = targetLow,
+                                targetHigh = targetHigh,
+                                veryLowThreshold = veryLowThreshold,
+                                veryHighThreshold = veryHighThreshold,
+                                valueRangeColorsEnabled = glucoseRangeColorsDisplayEnabled,
+                                showDelta = dashboardShowDelta,
+                                showReadingAge = dashboardShowReadingAge,
+                                deltaIntervalMinutes = deltaIntervalMinutes,
+                                arrowForecastColorsEnabled = glucoseArrowForecastEnabled,
+                                quietWindowUntilMs = quietWindowUntilMs,
+                                onQuietWindowClick = onNavigateToQuietWindow,
+                                onAddSensorClick = onNavigateToSensors,
+                                onSensorCardClick = onNavigateToSensors,
+                                onHeroClick = {
+                                    val autoVal = latestPoint?.value ?: tk.glucodata.GlucoseValueParser.parseFirstOrZero(currentGlucose)
+                                    val rawVal = latestPoint?.rawValue ?: autoVal
+                                    triggerCalibrationIfEnabled(
+                                        CalibrationSheetState.New(
+                                            autoVal,
+                                            rawVal,
+                                            latestPoint?.timestamp ?: System.currentTimeMillis(),
+                                            latestPoint?.sensorSerial?.takeIf { it.isNotBlank() } ?: sensorName
+                                        )
                                     )
-                                )
-                            }
-                        )
+                                }
+                            )
+                        }
                     }
 
                     // Pinned metrics live in the narrow left column here, two rows of
                     // two, rather than four cells squeezed across it.
                     if (showPinnedStats) {
                         item {
-                            tk.glucodata.ui.stats.PinnedStatsStrip(
-                                rows = 2,
-                                windowState = pinnedStatsWindow,
-                                editingSlotState = pinnedStatsEditingSlot
-                            )
+                            FontScaleCap {
+                                tk.glucodata.ui.stats.PinnedStatsStrip(
+                                    rows = 2,
+                                    windowState = pinnedStatsWindow,
+                                    editingSlotState = pinnedStatsEditingSlot
+                                )
+                            }
                         }
                     }
 
@@ -1379,13 +1657,23 @@ fun DashboardScreen(
                         }
                     }
 
+                    if (stateDoseHintProfileNoticeDue) {
+                        item {
+                            StateDoseHintProfileBanner(
+                                onAcknowledge = { viewModel.acknowledgeStateDoseHintProfileNotice() },
+                                onOpenModelProfile = onNavigateToPredictionModelProfile
+                            )
+                        }
+                    }
+
                     item {
                         RecentReadingsCard(
                             recentReadings = recentReadings,
                             unit = unit,
                             viewMode = viewMode,
                             footerLabel = stringResource(R.string.historyname),
-                            onViewHistory = onNavigateToHistory
+                            onViewHistory = onNavigateToHistory,
+                            leadingRows = journalOnlyRowsContent
                         ) { index, item ->
                             ReadingRow(
                                 point = item,
@@ -1395,6 +1683,7 @@ fun DashboardScreen(
                                 totalCount = recentReadings.size,
                                 history = recentReadingsTrendHistory,
                                 deltaText = recentReadingDeltaTexts.getOrNull(index),
+                                deltaRateMgdlPerMinute = recentReadingDeltas.getOrNull(index)?.rateMgdlPerMinute,
                                 peerReadings = recentReadingPeers.getOrNull(index).orEmpty(),
                                 peerSeries = peerSeriesById,
                                 multiSensorActive = multiSensorActive,
@@ -1456,10 +1745,13 @@ fun DashboardScreen(
                                         )
                                     )
                                 },
-                                onDeleteReading = { point ->
-                                    viewModel.deleteHistoryReading(point, sensorName)
+                                // Restricted mode: deleting readings is data clearing, as in History.
+                                onDeleteReading = if (restrictedMode.canClearData) {
+                                    { point -> viewModel.deleteHistoryReading(point, sensorName) }
+                                } else {
+                                    null
                                 },
-                                modifier = Modifier.animateItem()
+                                modifier = Modifier
                             )
                         }
                     }
@@ -1478,90 +1770,100 @@ fun DashboardScreen(
                         .padding(top = 8.dp, bottom = 8.dp)
                 ) {
                         Box(modifier = Modifier.weight(1f).fillMaxSize()) {
-                            key(sensorName) {
-                                DashboardChartSection(
-                                    modifier = Modifier.fillMaxSize(),
-                                    glucoseHistory = glucoseHistory,
-                                    multiSensorDisplay = multiSensorDisplay,
-                                    peerPredictionSeries = peerPredictionSeries,
-                                    journalMarkers = journalChartMarkers,
-                                    activeInsulinSummary = activeInsulinSummary,
-                                    activeInsulinFromRemote = activeInsulinFromRemote,
-                                    showEiob = journalEiobDisplayEnabled,
-                                    forecastDoseRecommendation = forecastDoseRecommendation,
-                                    appChartRangeColors = appChartRangeColorsEnabled,
-                                    predictionSeries = predictionSeries,
-                                    graphSmoothingMinutes = visualSmoothingMinutes,
-                                    collapseSmoothedData = dataSmoothingCollapseChunks,
-                                    previewWindowMode = previewWindowMode,
-                                    graphLow = graphLow,
-                                    graphHigh = graphHigh,
-                                    targetLow = targetLow,
-                                    targetHigh = targetHigh,
-                                    unit = unit,
-                                    veryLowThreshold = veryLowThreshold,
-                                    veryHighThreshold = veryHighThreshold,
-                                    calibrations = calibrations,
-                                    viewMode = viewMode,
-                                    onTimeRangeSelected = { timeRange = it },
-                                    selectedTimeRange = timeRange,
-                                    isExpanded = true,
-                                    expandedProgress = 1f,
-                                    expandedUnderlayBottom = 0.dp,
-                                    onToggleExpanded = null,
-                                    onPointClick = { point ->
-                                        clearJournalAction()
-                                        triggerCalibrationIfEnabled(
-                                            CalibrationSheetState.New(
-                                                point.value,
-                                                point.rawValue,
-                                                point.timestamp,
-                                                point.sensorSerial?.takeIf { it.isNotBlank() } ?: sensorName
-                                            )
-                                        )
-                                    },
-                                    onCalibrationClick = { cal ->
-                                        clearJournalAction()
-                                        triggerCalibrationIfEnabled(CalibrationSheetState.Edit(cal))
-                                    },
-                                    onTimelineTap = { suggestion ->
-                                        if (journalEnabled) {
-                                            showJournalAction(suggestion)
-                                        }
-                                    },
-                                    journalActionTimestamp = if (journalEnabled) journalActionTimestamp else null,
-                                    journalActionDisplayValue = if (journalEnabled) journalActionSuggestedDisplayValue else null,
-                                    onDismissJournalAction = { clearJournalAction() },
-                                    onJournalMarkerClick = { entryId ->
-                                        journalEntriesById[entryId]?.let { entry ->
+                            // Sensor role changes keep the existing viewport and plot state.
+                            key(Unit) {
+                                FontScaleCap {
+                                    DashboardChartSection(
+                                        headerAccessory = voiceReadingsStatus?.let { voice ->
+                                            { compact -> VoiceReadingsChartPill(voice, compact) }
+                                        },
+                                        modifier = Modifier.fillMaxSize(),
+                                        glucoseHistory = glucoseHistory,
+                                        primarySensorId = sensorName,
+                                        dataBounds = chartDataBounds,
+                                        onVisibleRangeChanged = viewModel::onChartViewportChanged,
+                                        multiSensorDisplay = multiSensorDisplay,
+                                        mainSensorOwnership = mainSensorOwnership,
+                                        peerPredictionSeries = peerPredictionSeries,
+                                        journalMarkers = journalChartMarkers,
+                                        activeInsulinSummary = activeInsulinSummary,
+                                        activeCarbsGrams = activeCarbsGrams,
+                                        stateDoseHint = stateDoseHint,
+                                        activeInsulinFromRemote = activeInsulinFromRemote,
+                                        showEiob = journalEiobDisplayEnabled,
+                                        appChartRangeColors = appChartRangeColorsEnabled,
+                                        predictionSeries = predictionSeries,
+                                        graphSmoothingMinutes = visualSmoothingMinutes,
+                                        graphCollapseMinutes = visualCollapseMinutes,
+                                        previewWindowMode = previewWindowMode,
+                                        graphLow = graphLow,
+                                        graphHigh = graphHigh,
+                                        targetLow = targetLow,
+                                        targetHigh = targetHigh,
+                                        unit = unit,
+                                        veryLowThreshold = veryLowThreshold,
+                                        veryHighThreshold = veryHighThreshold,
+                                        calibrations = calibrations,
+                                        viewMode = viewMode,
+                                        onTimeRangeSelected = { timeRange = it },
+                                        selectedTimeRange = timeRange,
+                                        isExpanded = true,
+                                        expandedProgress = 1f,
+                                        expandedUnderlayBottom = 0.dp,
+                                        onToggleExpanded = null,
+                                        onPointClick = { point ->
                                             clearJournalAction()
-                                            lastJournalType = entry.type
-                                            journalEditorRequest = JournalEditorRequest(entry.type, entry.timestamp, entry)
-                                        }
-                                    },
-                                    onViewportSnapshotChanged = { dashboardChartViewport = it }
-                                )
+                                            triggerCalibrationIfEnabled(
+                                                CalibrationSheetState.New(
+                                                    point.value,
+                                                    point.rawValue,
+                                                    point.timestamp,
+                                                    point.sensorSerial?.takeIf { it.isNotBlank() } ?: sensorName
+                                                )
+                                            )
+                                        },
+                                        onCalibrationClick = { cal ->
+                                            clearJournalAction()
+                                            triggerCalibrationIfEnabled(CalibrationSheetState.Edit(cal))
+                                        },
+                                        onTimelineTap = { suggestion ->
+                                            if (journalEnabled) {
+                                                showJournalAction(suggestion)
+                                            }
+                                        },
+                                        journalActionTimestamp = if (journalEnabled) journalActionTimestamp else null,
+                                        journalActionDisplayValue = if (journalEnabled) journalActionSuggestedDisplayValue else null,
+                                        journalActionAnchor = journalActionAnchor,
+                                        onDismissJournalAction = { clearJournalAction() },
+                                        onJournalMarkerClick = { entryId ->
+                                            journalEntriesById[entryId]?.let { entry ->
+                                                clearJournalAction()
+                                                lastJournalType = entry.type
+                                                journalEditorRequest = JournalEditorRequest(entry.type, entry.timestamp, entry)
+                                            }
+                                        },
+                                        onViewportSnapshotChanged = { dashboardChartViewport = it }
+                                    )
+                                }
                             }
-                            journalActionTimestamp?.let { actionTimestamp ->
-                                JournalFloatingActionMenu(
-                                    visible = journalEnabled,
-                                    selectedTimestamp = actionTimestamp,
-                                    viewportSnapshot = dashboardChartViewport,
-                                    onTypeSelected = {
-                                        lastJournalType = it
-                                        val suggestedGlucoseMgDl = journalActionSuggestedGlucoseMgDl
-                                        val suggestedAmountFraction = journalActionSuggestedAmountFraction
-                                        clearJournalAction()
-                                        journalEditorRequest = JournalEditorRequest(
-                                            type = it,
-                                            timestamp = actionTimestamp,
-                                            suggestedGlucoseMgDl = suggestedGlucoseMgDl,
-                                            suggestedChartAnchorGlucoseMgDl = suggestedGlucoseMgDl,
-                                            suggestedAmountFraction = suggestedAmountFraction
-                                        )
-                                    }
-                                )
-                            }
+                            JournalFloatingActionMenu(
+                                selectedTimestamp = journalActionTimestamp?.takeIf { journalEnabled },
+                                anchor = journalActionAnchor,
+                                onDismissRequest = { clearJournalAction() },
+                                onTypeSelected = { type, actionTimestamp ->
+                                    lastJournalType = type
+                                    val suggestedGlucoseMgDl = journalActionSuggestedGlucoseMgDl
+                                    val suggestedAmountFraction = journalActionSuggestedAmountFraction
+                                    clearJournalAction()
+                                    journalEditorRequest = JournalEditorRequest(
+                                        type = type,
+                                        timestamp = actionTimestamp,
+                                        suggestedGlucoseMgDl = suggestedGlucoseMgDl,
+                                        suggestedChartAnchorGlucoseMgDl = suggestedGlucoseMgDl,
+                                        suggestedAmountFraction = suggestedAmountFraction
+                                    )
+                                }
+                            )
                         }
 
                 }
@@ -1571,6 +1873,26 @@ fun DashboardScreen(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
+                    .pointerInput(listState, chartExpansionGestureGate) {
+                        awaitEachGesture {
+                            awaitFirstDown(
+                                requireUnconsumed = false,
+                                pass = PointerEventPass.Initial
+                            )
+                            chartExpansionGestureGate.onGestureStarted(
+                                startedAtTop = listState.firstVisibleItemIndex == 0 &&
+                                    listState.firstVisibleItemScrollOffset == 0,
+                                chartExpanded = chartBoostState.floatValue > 0f
+                            )
+                            try {
+                                do {
+                                    val event = awaitPointerEvent(PointerEventPass.Final)
+                                } while (event.changes.any { it.pressed })
+                            } finally {
+                                chartExpansionGestureGate.onGestureEnded()
+                            }
+                        }
+                    }
                     .nestedScroll(nestedScrollConnection)
                     .padding(padding),
                 state = listState,
@@ -1583,48 +1905,55 @@ fun DashboardScreen(
                             .padding(horizontal = contentHorizontalPadding)
                             .onSizeChanged { measuredHeaderHeightPx = it.height }
                     ) {
-                        DashboardCombinedHeader(
-                            currentGlucose = currentGlucose,
-                            currentRate = currentRate,
-                            viewMode = viewMode,
-                            latestPoint = latestPoint,
-                            sensorName = sensorName,
-                            daysRemaining = daysRemaining,
-                            activeSensors = activeSensorList,
-                            sensorStatus = sensorStatus,
-                            sensorProgress = sensorProgress,
-                            sensorHoursRemaining = sensorHoursRemaining,
-                            currentDay = currentDay,
-                            history = glucoseHistory, // Trend must see measured data: visual smoothing
-                            // reshapes the recent slope, and the notification/broadcast
-                            // arrow computes from unsmoothed history
-                            calibratedValue = calibratedValue,
-                            currentSnapshot = dashboardCurrentSnapshot,
-                            dataState = dashboardDataState,
-                            peerReadings = peerCurrentReadings,
-                            onPeerReadingClick = { viewModel.promoteSensorToPrimary(it) },
-                            isMmol = tk.glucodata.ui.util.GlucoseFormatter.isMmol(unit),
-                            targetLow = targetLow,
-                            targetHigh = targetHigh,
-                            veryLowThreshold = veryLowThreshold,
-                            veryHighThreshold = veryHighThreshold,
-                            valueRangeColorsEnabled = glucoseRangeColorsDisplayEnabled,
-                            showDelta = dashboardShowDelta,
-                            deltaIntervalMinutes = deltaIntervalMinutes,
-                            arrowForecastColorsEnabled = glucoseArrowForecastEnabled,
-                            onHeroClick = {
-                                val autoVal = latestPoint?.value ?: tk.glucodata.GlucoseValueParser.parseFirstOrZero(currentGlucose)
-                                val rawVal = latestPoint?.rawValue ?: autoVal
-                                triggerCalibrationIfEnabled(
-                                    CalibrationSheetState.New(
-                                        autoVal,
-                                        rawVal,
-                                        latestPoint?.timestamp ?: System.currentTimeMillis(),
-                                        latestPoint?.sensorSerial?.takeIf { it.isNotBlank() } ?: sensorName
+                        FontScaleCap {
+                            DashboardCombinedHeader(
+                                currentGlucose = currentGlucose,
+                                currentRate = currentRate,
+                                viewMode = viewMode,
+                                latestPoint = latestPoint,
+                                sensorName = sensorName,
+                                daysRemaining = daysRemaining,
+                                activeSensors = activeSensorList,
+                                sensorStatus = sensorStatus,
+                                sensorProgress = sensorProgress,
+                                sensorHoursRemaining = sensorHoursRemaining,
+                                currentDay = currentDay,
+                                history = glucoseHistory, // Trend must see measured data: visual smoothing
+                                // reshapes the recent slope, and the notification/broadcast
+                                // arrow computes from unsmoothed history
+                                calibratedValue = calibratedValue,
+                                currentSnapshot = dashboardCurrentSnapshot,
+                                dataState = dashboardDataState,
+                                peerReadings = peerCurrentReadings,
+                                onPeerReadingClick = { viewModel.promoteSensorToPrimary(it) },
+                                isMmol = tk.glucodata.ui.util.GlucoseFormatter.isMmol(unit),
+                                targetLow = targetLow,
+                                targetHigh = targetHigh,
+                                veryLowThreshold = veryLowThreshold,
+                                veryHighThreshold = veryHighThreshold,
+                                valueRangeColorsEnabled = glucoseRangeColorsDisplayEnabled,
+                                showDelta = dashboardShowDelta,
+                                showReadingAge = dashboardShowReadingAge,
+                                deltaIntervalMinutes = deltaIntervalMinutes,
+                                arrowForecastColorsEnabled = glucoseArrowForecastEnabled,
+                                quietWindowUntilMs = quietWindowUntilMs,
+                                onQuietWindowClick = onNavigateToQuietWindow,
+                                onAddSensorClick = onNavigateToSensors,
+                                onSensorCardClick = onNavigateToSensors,
+                                onHeroClick = {
+                                    val autoVal = latestPoint?.value ?: tk.glucodata.GlucoseValueParser.parseFirstOrZero(currentGlucose)
+                                    val rawVal = latestPoint?.rawValue ?: autoVal
+                                    triggerCalibrationIfEnabled(
+                                        CalibrationSheetState.New(
+                                            autoVal,
+                                            rawVal,
+                                            latestPoint?.timestamp ?: System.currentTimeMillis(),
+                                            latestPoint?.sensorSerial?.takeIf { it.isNotBlank() } ?: sensorName
+                                        )
                                     )
-                                )
-                            }
-                        )
+                                }
+                            )
+                        }
                     }
                 }
 
@@ -1682,6 +2011,10 @@ fun DashboardScreen(
                                 )
                     Box(
                         modifier = Modifier
+                            // Under every other item: expanded, the chart's grid carries on
+                            // behind the hero above and the readings below, and those cards
+                            // have to land on top of it, not under it.
+                            .zIndex(-1f)
                             .padding(horizontal = animatedChartHorizontalPadding.coerceAtLeast(0.dp))
                     ) {
                         Box(
@@ -1689,112 +2022,125 @@ fun DashboardScreen(
                                 .fillMaxWidth()
                                 .height(animatedChartItemHeight)
                         ) {
-                            key(sensorName) {
-                                DashboardChartSection(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(bottom = 0.dp),
-                                    glucoseHistory = glucoseHistory,
-                                    multiSensorDisplay = multiSensorDisplay,
-                                    peerPredictionSeries = peerPredictionSeries,
-                                    journalMarkers = journalChartMarkers,
-                                    activeInsulinSummary = activeInsulinSummary,
-                                    activeInsulinFromRemote = activeInsulinFromRemote,
-                                    showEiob = journalEiobDisplayEnabled,
-                                    forecastDoseRecommendation = forecastDoseRecommendation,
-                                    appChartRangeColors = appChartRangeColorsEnabled,
-                                    predictionSeries = predictionSeries,
-                                    graphSmoothingMinutes = visualSmoothingMinutes,
-                                    collapseSmoothedData = dataSmoothingCollapseChunks,
-                                    previewWindowMode = previewWindowMode,
-                                    graphLow = graphLow,
-                                    graphHigh = graphHigh,
-                                    targetLow = targetLow,
-                                    targetHigh = targetHigh,
-                                    unit = unit,
-                                    veryLowThreshold = veryLowThreshold,
-                                    veryHighThreshold = veryHighThreshold,
-                                    calibrations = calibrations,
-                                    viewMode = viewMode,
-                                    onTimeRangeSelected = { timeRange = it },
-                                    selectedTimeRange = timeRange,
-                                    isExpanded = isChartExpanded,
-                                    expandedProgress = expandedProgress,
-                                    expandedUnderlayBottom = 0.dp,
-                                    onToggleExpanded = null,
-                                    chartBoostProgress = chartBoostProgress,
-                                    onPointClick = { point ->
-                                        clearJournalAction()
-                                        triggerCalibrationIfEnabled(
-                                            CalibrationSheetState.New(
-                                                point.value,
-                                                point.rawValue,
-                                                point.timestamp,
-                                                point.sensorSerial?.takeIf { it.isNotBlank() } ?: sensorName
-                                            )
-                                        )
-                                    },
-                                    onCalibrationClick = { cal ->
-                                        clearJournalAction()
-                                        triggerCalibrationIfEnabled(CalibrationSheetState.Edit(cal))
-                                    },
-                                    onTimelineTap = { suggestion ->
-                                        if (journalEnabled) {
-                                            showJournalAction(suggestion)
-                                        }
-                                    },
-                                    journalActionTimestamp = if (journalEnabled) journalActionTimestamp else null,
-                                    journalActionDisplayValue = if (journalEnabled) journalActionSuggestedDisplayValue else null,
-                                    onDismissJournalAction = { clearJournalAction() },
-                                    onJournalMarkerClick = { entryId ->
-                                        journalEntriesById[entryId]?.let { entry ->
+                            // Sensor role changes keep the existing viewport and plot state.
+                            key(Unit) {
+                                FontScaleCap {
+                                    DashboardChartSection(
+                                        headerAccessory = voiceReadingsStatus?.let { voice ->
+                                            { compact -> VoiceReadingsChartPill(voice, compact) }
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(bottom = 0.dp),
+                                        glucoseHistory = glucoseHistory,
+                                        primarySensorId = sensorName,
+                                        dataBounds = chartDataBounds,
+                                        onVisibleRangeChanged = viewModel::onChartViewportChanged,
+                                        multiSensorDisplay = multiSensorDisplay,
+                                        mainSensorOwnership = mainSensorOwnership,
+                                        peerPredictionSeries = peerPredictionSeries,
+                                        journalMarkers = journalChartMarkers,
+                                        activeInsulinSummary = activeInsulinSummary,
+                                        activeCarbsGrams = activeCarbsGrams,
+                                        stateDoseHint = stateDoseHint,
+                                        activeInsulinFromRemote = activeInsulinFromRemote,
+                                        showEiob = journalEiobDisplayEnabled,
+                                        appChartRangeColors = appChartRangeColorsEnabled,
+                                        predictionSeries = predictionSeries,
+                                        graphSmoothingMinutes = visualSmoothingMinutes,
+                                        graphCollapseMinutes = visualCollapseMinutes,
+                                        previewWindowMode = previewWindowMode,
+                                        graphLow = graphLow,
+                                        graphHigh = graphHigh,
+                                        targetLow = targetLow,
+                                        targetHigh = targetHigh,
+                                        unit = unit,
+                                        veryLowThreshold = veryLowThreshold,
+                                        veryHighThreshold = veryHighThreshold,
+                                        calibrations = calibrations,
+                                        viewMode = viewMode,
+                                        onTimeRangeSelected = { timeRange = it },
+                                        selectedTimeRange = timeRange,
+                                        isExpanded = isChartExpanded,
+                                        expandedProgress = expandedProgress,
+                                        expandedUnderlayBottom = 0.dp,
+                                        onToggleExpanded = null,
+                                        chartBoostProgress = chartBoostProgress,
+                                        // A whole viewport each way reaches the list's edges
+                                        // from anywhere the chart can sit; the list clips it.
+                                        backdropBleed = viewportHeight,
+                                        backdropContentInset = contentHorizontalPadding,
+                                        onPointClick = { point ->
                                             clearJournalAction()
-                                            lastJournalType = entry.type
-                                            journalEditorRequest = JournalEditorRequest(entry.type, entry.timestamp, entry)
-                                        }
-                                    },
-                                    onViewportSnapshotChanged = { dashboardChartViewport = it }
-                                )
+                                            triggerCalibrationIfEnabled(
+                                                CalibrationSheetState.New(
+                                                    point.value,
+                                                    point.rawValue,
+                                                    point.timestamp,
+                                                    point.sensorSerial?.takeIf { it.isNotBlank() } ?: sensorName
+                                                )
+                                            )
+                                        },
+                                        onCalibrationClick = { cal ->
+                                            clearJournalAction()
+                                            triggerCalibrationIfEnabled(CalibrationSheetState.Edit(cal))
+                                        },
+                                        onTimelineTap = { suggestion ->
+                                            if (journalEnabled) {
+                                                showJournalAction(suggestion)
+                                            }
+                                        },
+                                        journalActionTimestamp = if (journalEnabled) journalActionTimestamp else null,
+                                        journalActionDisplayValue = if (journalEnabled) journalActionSuggestedDisplayValue else null,
+                                        journalActionAnchor = journalActionAnchor,
+                                        onDismissJournalAction = { clearJournalAction() },
+                                        onJournalMarkerClick = { entryId ->
+                                            journalEntriesById[entryId]?.let { entry ->
+                                                clearJournalAction()
+                                                lastJournalType = entry.type
+                                                journalEditorRequest = JournalEditorRequest(entry.type, entry.timestamp, entry)
+                                            }
+                                        },
+                                        onViewportSnapshotChanged = { dashboardChartViewport = it }
+                                    )
+                                }
                             }
-                            journalActionTimestamp?.let { actionTimestamp ->
-                                JournalFloatingActionMenu(
-                                    visible = journalEnabled,
-                                    selectedTimestamp = actionTimestamp,
-                                    viewportSnapshot = dashboardChartViewport,
-                                    onTypeSelected = {
-                                        lastJournalType = it
-                                        val suggestedGlucoseMgDl = journalActionSuggestedGlucoseMgDl
-                                        val suggestedAmountFraction = journalActionSuggestedAmountFraction
-                                        clearJournalAction()
-                                        journalEditorRequest = JournalEditorRequest(
-                                            type = it,
-                                            timestamp = actionTimestamp,
-                                            suggestedGlucoseMgDl = suggestedGlucoseMgDl,
-                                            suggestedChartAnchorGlucoseMgDl = suggestedGlucoseMgDl,
-                                            suggestedAmountFraction = suggestedAmountFraction
-                                        )
-                                    }
-                                )
-                            }
+                            JournalFloatingActionMenu(
+                                selectedTimestamp = journalActionTimestamp?.takeIf { journalEnabled },
+                                anchor = journalActionAnchor,
+                                onDismissRequest = { clearJournalAction() },
+                                onTypeSelected = { type, actionTimestamp ->
+                                    lastJournalType = type
+                                    val suggestedGlucoseMgDl = journalActionSuggestedGlucoseMgDl
+                                    val suggestedAmountFraction = journalActionSuggestedAmountFraction
+                                    clearJournalAction()
+                                    journalEditorRequest = JournalEditorRequest(
+                                        type = type,
+                                        timestamp = actionTimestamp,
+                                        suggestedGlucoseMgDl = suggestedGlucoseMgDl,
+                                        suggestedChartAnchorGlucoseMgDl = suggestedGlucoseMgDl,
+                                        suggestedAmountFraction = suggestedAmountFraction
+                                    )
+                                }
+                            )
                         }
                     }
 
-                    // Shares the chart's item on purpose: the range chips are the last
-                    // thing inside it, so a separate item would put a full
-                    // `dashboardItemSpacing` between the chips and this strip.
+                    // Shares the chart's item so the gap above it can be set here. It is the
+                    // list's own spacing: the strip sits as far from the range picker as
+                    // the readings sit from the strip, collapsed or expanded.
                     if (showPinnedStats) {
-                        tk.glucodata.ui.stats.PinnedStatsStrip(
-                            modifier = Modifier.padding(
-                                start = contentHorizontalPadding,
-                                end = contentHorizontalPadding,
-                                // Between the two extremes: a separate lazy item put a
-                                // full 12 dp here and read as a hole, 2 dp had the strip
-                                // welded to the chart card once the chart collapses.
-                                top = 8.dp
-                            ),
-                            windowState = pinnedStatsWindow,
-                            editingSlotState = pinnedStatsEditingSlot
-                        )
+                        FontScaleCap {
+                            tk.glucodata.ui.stats.PinnedStatsStrip(
+                                modifier = Modifier.padding(
+                                    start = contentHorizontalPadding,
+                                    end = contentHorizontalPadding,
+                                    top = dashboardItemSpacing
+                                ),
+                                windowState = pinnedStatsWindow,
+                                editingSlotState = pinnedStatsEditingSlot
+                            )
+                        }
                     }
 }
 
@@ -1814,7 +2160,8 @@ fun DashboardScreen(
                             unit = unit,
                             viewMode = viewMode,
                             footerLabel = stringResource(R.string.historyname),
-                            onViewHistory = onNavigateToHistory
+                            onViewHistory = onNavigateToHistory,
+                            leadingRows = journalOnlyRowsContent
                         ) { index, item ->
                             ReadingRow(
                                 point = item,
@@ -1824,6 +2171,7 @@ fun DashboardScreen(
                                 totalCount = recentReadings.size,
                                 history = recentReadingsTrendHistory,
                                 deltaText = recentReadingDeltaTexts.getOrNull(index),
+                                deltaRateMgdlPerMinute = recentReadingDeltas.getOrNull(index)?.rateMgdlPerMinute,
                                 peerReadings = recentReadingPeers.getOrNull(index).orEmpty(),
                                 peerSeries = peerSeriesById,
                                 multiSensorActive = multiSensorActive,
@@ -1885,18 +2233,18 @@ fun DashboardScreen(
                                         )
                                     )
                                 },
-                                onDeleteReading = { point ->
-                                    viewModel.deleteHistoryReading(point, sensorName)
+                                // Restricted mode: deleting readings is data clearing, as in History.
+                                onDeleteReading = if (restrictedMode.canClearData) {
+                                    { point -> viewModel.deleteHistoryReading(point, sensorName) }
+                                } else {
+                                    null
+                                },
+                                onBaselineHeightMeasured = if (index == 0) {
+                                    { measuredReadingBaselineHeightPx = it }
+                                } else {
+                                    null
                                 },
                                 modifier = Modifier
-                                    .then(
-                                        if (index == 0) {
-                                            Modifier.onSizeChanged { measuredReadingRowHeightPx = it.height }
-                                        } else {
-                                            Modifier
-                                        }
-                                    )
-                                    .animateItem()
                             )
                         }
                     }
@@ -1926,15 +2274,14 @@ fun DashboardScreen(
                             onEditCalibration = { cal ->
                                 triggerCalibrationIfEnabled(CalibrationSheetState.Edit(cal))
                             },
-                            onViewHistory = onNavigateToCalibrations,
-                            snackbarHostState = snackbarHostState
+                            onViewHistory = onNavigateToCalibrations
                         )
                     }
                 }
             }
             }
 
-            if (journalEnabled && journalDashboardQuickAdd) {
+            if (journalEnabled && journalDashboardQuickAdd && journalEditable) {
                 JournalExpandableFab(
                     expanded = dashboardFabExpanded,
                     onExpandedChange = {
@@ -1966,9 +2313,9 @@ fun DashboardScreen(
                             suggestedChartAnchorGlucoseMgDl = suggestedGlucoseMgDl
                         )
                     },
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = 20.dp, bottom = 20.dp)
+                    // The centre trough keeps the FAB clear of timestamps and glucose values.
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                    horizontalAlignment = Alignment.CenterHorizontally
                 )
             }
         }

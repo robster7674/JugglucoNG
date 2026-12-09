@@ -48,7 +48,18 @@ import tk.glucodata.R
 import java.lang.Math.min
 
 class IconValueDataSourceService: SuspendingComplicationDataSourceService()  {
-private var glview: GlucoseValue? =null
+    /** The number, drawn with the app's palette rather than the legacy colours. */
+    private fun valueBitmap(text: String, timeMillis: Long): android.graphics.Bitmap {
+        val isMmol = ComplicationRenderer.isMmol()
+        val value = GlucoseComplicationData.currentReading()?.value ?: Float.NaN
+        // ICON slots are tinted by the face, so the mask is drawn white; the
+        // SHORT_TEXT and RANGED_VALUE forms carry the value as text instead.
+        return ComplicationRenderer.valueBitmap(
+            256, text, value, isMmol, ComplicationRenderer.ICON_TINT,
+        )
+    }
+
+private var glview: WearComplicationValue? =null
 
     override fun onComplicationActivated( complicationInstanceId: Int, type: ComplicationType) {
         Log.d(LOG_ID, "onComplicationActivated(): $complicationInstanceId")
@@ -56,13 +67,13 @@ private var glview: GlucoseValue? =null
     override fun onComplicationDeactivated(complicationInstanceId: Int) {
         Log.d(LOG_ID, "onComplicationDeactivated(): $complicationInstanceId")
     }
-fun getview(type: ComplicationType):GlucoseValue {
+fun getview(type: ComplicationType):WearComplicationValue {
      if(glview==null) {
         val width:Int = 150
         val height:Int = 150
-         glview= GlucoseValue(width,height)
+         glview= WearComplicationValue(width,height)
          }
-      return glview as GlucoseValue;
+      return glview as WearComplicationValue;
       }
     override fun getPreviewData(type: ComplicationType): ComplicationData {
         val reading = GlucoseComplicationData.previewReading()
@@ -73,7 +84,7 @@ fun getview(type: ComplicationType):GlucoseValue {
                 MonochromaticImageComplicationData.Builder(
                     MonochromaticImage.Builder(
                         Icon.createWithBitmap(
-                            getview(type).getNumberBitmap(reading.text, reading.timeMillis, -1, now),
+                            valueBitmap(reading.text, reading.timeMillis),
                         ),
                     ).build(),
                     contentDescription = PlainComplicationText.Builder(text = "Glucose Value").build(),
@@ -106,7 +117,7 @@ fun getview(type: ComplicationType):GlucoseValue {
                  getview(type).getnovalue()
                  } else {
                      Log.i(LOG_ID,"MonochromaticImage ${glucose.text}")
-                    getview(type).getNumberBitmap(glucose.text,glucose.timeMillis,glucose.index,now)
+                    valueBitmap(glucose.text, glucose.timeMillis)
                      }
              val image=Icon.createWithBitmap(bitmap)
              val complicationPendingIntent = GlucoseComplicationData.tapAction()

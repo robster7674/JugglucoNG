@@ -534,6 +534,13 @@ object OutboundApi {
                 Natives.getxDripTrendName(rateMgdlPerMinute) ?: ""
             }
         }
+        /**
+         * Latest known skin temperature in °C for this reading's sensor, from
+         * the same sources the Statistics card reads ([SensorTemperature]).
+         * Null when the sensor has no temperature channel — rendered as empty.
+         */
+        val temperatureC: Float? get() =
+            runCatching { SensorTemperature.latestTemperatureC(sensorId) }.getOrNull()
         val trendArrow: String get() = trendArrow(trendName)
         val trendArrowEmoji: String get() = trendArrowEmoji(trendName)
         val iob: Float get() = runCatching { Natives.getIOBvalue(timeMillis) }.getOrDefault(Float.NaN)
@@ -576,22 +583,17 @@ object OutboundApi {
             DateFormat.SHORT,
             Locale.getDefault()
         ).format(Date(reading.timeMillis))
-        val journal = if (
-            template.contains("{journal") ||
-            template.contains("{iob}") ||
-            template.contains("{cob}")
-        ) {
-            reading.journal
-        } else {
-            JournalSnapshot()
-        }
+        val journal = if (needsJournalSnapshot(template)) reading.journal else JournalSnapshot()
         val effectiveIob = journal.iob.takeIf { it.isFinite() } ?: reading.iob
         val journalEvents = journalEventsJsonArray(journal)
         val effectiveStatus = status
             ?: destination?.rangeStatus(reading.mgdl)
             ?: OutboundApiSettings.TUNNEL_STATUS_IN_RANGE
         val statusEmojiValue = statusEmoji(effectiveStatus)
-        return template
+        val sensorBattery = if ("{battery}" in template) {
+            runCatching { ManagedSensorRuntime.resolveUiSnapshot(reading.sensorId, reading.sensorId) }.getOrNull()
+        } else null
+        val rendered = template
             .replace("{event_id}", reading.eventId)
             .replace("{recipient}", reading.recipient)
             .replace("{value}", reading.displayText)
@@ -622,6 +624,8 @@ object OutboundApi {
             .replace("{time}", time)
             .replace("{sensor}", reading.sensorId)
             .replace("{sensor_gen}", reading.sensorGen.toString())
+            .replace("{temp}", formatTemperatureC(reading.temperatureC))
+            .replace("{battery}", formatSensorBattery(sensorBattery?.batteryPercent ?: -1, sensorBattery?.batteryMillivolts ?: 0))
             .replace("{alarm}", reading.alarm.toString())
             .replace("{iob}", if (effectiveIob.isFinite()) formatNumber(effectiveIob, 2) else "0")
             .replace("{journal_iob}", if (journal.iob.isFinite()) formatNumber(journal.iob, 2) else "0")
@@ -632,7 +636,42 @@ object OutboundApi {
             .replace("{test}", reading.test.toString())
             .replace("{status}", effectiveStatus)
             .replace("{status_emoji}", statusEmojiValue)
+        return OutboundApiInsulinTokens.expand(
+            template = rendered,
+            types = OutboundApiInsulinTokens.parse(journal.json),
+            atMillis = reading.timeMillis,
+            formatTime = ::formatTimeOfDay
+        )
     }
+
+    private fun formatTimeOfDay(timeMillis: Long): String =
+        DateFormat.getTimeInstance(DateFormat.SHORT, Locale.getDefault()).format(Date(timeMillis))
+
+    /**
+     * Tokens that need no journal read. Anything else in a template — `{iob}`,
+     * `{cob}`, `{journal…}` or a per-insulin-type token, whose spelling depends
+     * on what the user named their insulin — means the snapshot has to be
+     * loaded, which costs a Room query per send.
+     */
+    private val STATIC_TOKENS = setOf(
+        "event_id", "recipient", "value", "unit", "mgdl", "mmol",
+        "auto", "auto_value", "auto_mgdl", "auto_mmol",
+        "raw", "raw_mgdl", "raw_mmol",
+        "trend", "trend_arrow", "rate_mgdl", "rate_mmol",
+        "timestamp", "time", "sensor", "sensor_gen", "temp", "battery", "alarm",
+        "test", "status", "status_emoji"
+    )
+
+    // The closing brace must be escaped: JVM java.util.regex tolerates a bare
+    // `}`, but Android's ICU-backed Pattern (Android 16) rejects it with
+    // PatternSyntaxException, which turns this object's <clinit> into an
+    // ExceptionInInitializerError and force-closes the app on every reading.
+    private val PLACEHOLDER = Regex("\\{[^{}\\s]+\\}")
+
+    internal fun needsJournalSnapshot(template: String): Boolean =
+        PLACEHOLDER.findAll(template).any { match ->
+            match.value.removeSurrounding("{", "}") !in STATIC_TOKENS
+        }
 
     internal fun statusEmoji(status: String): String = when (status) {
         OutboundApiSettings.TUNNEL_STATUS_HIGH -> "\uD83D\uDFE1"      // 🟡
@@ -645,6 +684,20 @@ object OutboundApi {
     internal fun formatNumber(value: Float, decimals: Int): String {
         if (!value.isFinite()) return ""
         return "%.${decimals}f".format(Locale.US, value)
+    }
+
+    /**
+     * Renders a `{temp}` token: 1-decimal °C number, or empty when the sensor
+     * has no known temperature. Never invents a value.
+     */
+    internal fun formatTemperatureC(value: Float?): String =
+        if (value != null && value.isFinite()) formatNumber(value, 1) else ""
+
+    /** Prefer reported percentage, otherwise show sensor voltage with its unit. */
+    internal fun formatSensorBattery(percent: Int, millivolts: Int): String = when {
+        percent in 0..100 -> "$percent%"
+        millivolts > 0 -> "${formatNumber(millivolts / 1000f, 3)} V"
+        else -> ""
     }
 
     internal fun displayToMgdl(value: Float): Int {
@@ -665,11 +718,7 @@ object OutboundApi {
     }
 
     private fun loadJournalSnapshot(timeMillis: Long): JournalSnapshot {
-        val raw = runCatching {
-            val type = Class.forName("tk.glucodata.OutboundApiJournalSnapshot")
-            val method = type.getMethod("snapshotJson", java.lang.Long.TYPE)
-            method.invoke(null, timeMillis) as? String
-        }.getOrNull() ?: return JournalSnapshot()
+        val raw = JournalSnapshotAccess.snapshotJson(timeMillis)
         if (raw.isBlank()) return JournalSnapshot()
         return runCatching {
             val json = JSONObject(raw)
@@ -1110,6 +1159,10 @@ class OutboundApiWorker(
                 .put("cob", journal.cob.takeIf { it.isFinite() })
                 .put("journal_cob", journal.cob.takeIf { it.isFinite() })
                 .put("journal_events", journalEvents)
+                .put(
+                    OutboundApiInsulinTokens.JSON_ARRAY,
+                    journal.json?.optJSONArray(OutboundApiInsulinTokens.JSON_ARRAY)
+                )
                 .put("journal", journal.json)
                 .put("message", message)
         }

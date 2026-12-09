@@ -2,8 +2,10 @@ package tk.glucodata.drivers
 
 import java.util.Locale
 import tk.glucodata.Applic
+import tk.glucodata.GlucoseReadingSource
 import tk.glucodata.HistorySyncAccess
 import tk.glucodata.Log
+import tk.glucodata.Natives
 import tk.glucodata.SuperGattCallback
 import tk.glucodata.UiRefreshBus
 
@@ -12,12 +14,91 @@ import tk.glucodata.UiRefreshBus
  * Values are stored in Room as mg/dL and published through the same live path as
  * managed BLE sensors, so dashboard, notification history, widgets, and alerts can
  * consume them without source-specific UI code.
+ *
+ * Sources that own no native sensor record ask for [mirrorToNative]. Room is what
+ * the phone's own UI reads, so stopping there looks complete — but everything
+ * served out of native reads the native sensor list instead, and a sensor with no
+ * poll data there is skipped entirely. That is why a follower-only setup answered
+ * the built-in web server's /api/v1/entries endpoints with "{}". BLE drivers that
+ * already keep their own native shell must leave the flag off so exactly one
+ * writer owns each sensor's window.
  */
 object VirtualGlucoseSensorBridge {
     private const val TAG = "VirtualGlucose"
     private const val MMOL_TO_MGDL = 18.0182f
     private const val MIN_REASONABLE_TIMESTAMP_MS = 946_684_800_000L
     private const val MAX_FUTURE_TIMESTAMP_DRIFT_MS = 10L * 60L * 1000L
+    private val mirrorLock = Any()
+
+    private val nativeMirror = VirtualSensorNativeMirror(
+        readShellStartSeconds = { serial ->
+            val sensorPtr = Natives.str2sensorptr(serial)
+            if (sensorPtr == 0L) 0L else Natives.getSensorStartmsecFromSensorptr(sensorPtr) / 1000L
+        },
+        openShell = { serial, startSeconds, minimumRecords ->
+            if (Natives.ensureSensorShellWithCapacity(serial, startSeconds, minimumRecords) == 0L) {
+                // Geometry is chosen once, at creation; a shell that already
+                // exists at a smaller size is still perfectly usable.
+                Natives.ensureSensorShell(serial, startSeconds)
+            }
+        },
+        rebaseShell = { serial, startSeconds -> Natives.rebaseDirectStreamWindow(serial, startSeconds) },
+        writeBatch = { timestampsSec, glucose, raws, serial, primaryIsResolved ->
+            if (primaryIsResolved) Natives.addResolvedGlucoseStreamBatchWithRawTemp(
+                timestampsSec,
+                glucose,
+                raws,
+                FloatArray(timestampsSec.size),
+                serial,
+            ) else Natives.addGlucoseStreamBatchWithRawTemp(
+                timestampsSec, glucose, raws, FloatArray(timestampsSec.size), serial,
+            )
+        },
+    )
+
+    /**
+     * Serialised because the window's start is read, then written, then used to
+     * decide which readings are in range; two poll threads interleaving there
+     * would filter against a start the other had already moved.
+     */
+    private fun mirrorIntoNative(
+        sensorSerial: String,
+        readings: List<Reading>,
+        logLabel: String,
+        nativeFamily: ManagedSensorUiFamily,
+        primaryIsResolved: Boolean = true,
+    ): Int = synchronized(mirrorLock) {
+        val stored = runCatching { nativeMirror.mirror(sensorSerial, readings, logLabel, primaryIsResolved) }
+            .onFailure { Log.stack(TAG, "mirrorIntoNative($sensorSerial)", it) }
+            .getOrDefault(0)
+        // Stamp only once a shell exists: the stamp call would otherwise create one.
+        // Without it the mirror is Libre 2 by elimination to anything reading the
+        // native record, including the xDrip source name and a Clone recipient.
+        if (stored > 0 && nativeFamily != ManagedSensorUiFamily.GENERIC) {
+            runCatching { Natives.setSensorManagedFamily(sensorSerial, nativeFamily.nativeCode) }
+                .onFailure { Log.stack(TAG, "mirrorIntoNative(setSensorManagedFamily)", it) }
+        }
+        stored
+    }
+
+    /**
+     * Native mirror only, for a driver that stores and publishes its readings itself (stock
+     * lanes, Room) but owns no native shell. Without it the built-in web server's
+     * /api/v1/entries, which reads native records only, never sees the sensor.
+     */
+    @JvmStatic
+    fun mirrorToNative(
+        sensorSerial: String,
+        readings: List<Reading>,
+        logLabel: String,
+        nativeFamily: ManagedSensorUiFamily,
+    ): Int {
+        if (sensorSerial.isBlank()) return 0
+        val nowMs = System.currentTimeMillis()
+        val valid = readings.filter { isUsableHistoryReading(it, nowMs) }
+        if (valid.isEmpty()) return 0
+        return mirrorIntoNative(sensorSerial, valid, logLabel, nativeFamily, primaryIsResolved = false)
+    }
 
     data class Reading(
         val timestampMs: Long,
@@ -41,6 +122,9 @@ object VirtualGlucoseSensorBridge {
         logLabel: String = "virtual",
         backfill: Boolean = true,
         nearDuplicateWindowMs: Long = 0L,
+        mirrorToNative: Boolean = false,
+        source: String = GlucoseReadingSource.SENSOR,
+        nativeFamily: ManagedSensorUiFamily = ManagedSensorUiFamily.GENERIC,
     ): Int {
         if (sensorSerial.isBlank() || readings.isEmpty()) return 0
         val nowMs = System.currentTimeMillis()
@@ -50,6 +134,14 @@ object VirtualGlucoseSensorBridge {
             Log.w(TAG, "Skipped $skippedInvalid invalid $logLabel history points for $sensorSerial")
         }
         if (validReadings.isEmpty()) return 0
+        // Deliberately before the Room dedup below: on an app that already holds
+        // this history in Room, every point is a duplicate there and nothing
+        // would reach native, leaving the mirror empty forever. Native writes are
+        // addressed by minute slot and idempotent, so re-offering the whole page
+        // each poll is what refills a mirror that started out behind.
+        if (mirrorToNative) {
+            mirrorIntoNative(sensorSerial, validReadings, logLabel, nativeFamily)
+        }
         val latestRoomTimestamp = if (backfill) 0L else HistorySyncAccess.getLatestTimestampForSensor(sensorSerial)
         val existingTimestamps = if (nearDuplicateWindowMs > 0L) {
             val minTimestamp = validReadings.minOf { it.timestampMs }
@@ -89,7 +181,14 @@ object VirtualGlucoseSensorBridge {
             values[index] = reading.storageGlucoseMgdl
             rawValues[index] = reading.rawMgdl.takeIf { it.isFinite() && it > 0f } ?: Float.NaN
         }
-        if (!HistorySyncAccess.storeSensorHistoryBatchBlocking(sensorSerial, timestamps, values, rawValues)) {
+        if (!HistorySyncAccess.storeSensorHistoryBatchWithSourceBlocking(
+                sensorSerial,
+                timestamps,
+                values,
+                rawValues,
+                source,
+            )
+        ) {
             return 0
         }
         Log.i(
@@ -151,6 +250,9 @@ object VirtualGlucoseSensorBridge {
         reading: Reading,
         sensorGen: Int,
         logLabel: String = "virtual",
+        mirrorToNative: Boolean = false,
+        source: String = GlucoseReadingSource.SENSOR,
+        nativeFamily: ManagedSensorUiFamily = ManagedSensorUiFamily.GENERIC,
     ) {
         if (sensorSerial.isBlank()) return
         if (!isUsableCurrentReading(reading, System.currentTimeMillis())) {
@@ -160,13 +262,17 @@ object VirtualGlucoseSensorBridge {
 
         val rawMgdl = reading.rawMgdl.takeIf { it.isFinite() && it > 0f } ?: 0f
         val rate = reading.rate.takeIf { it.isFinite() } ?: 0f
-        HistorySyncAccess.storeCurrentReadingAsync(
+        HistorySyncAccess.storeCurrentReadingWithSourceAsync(
             reading.timestampMs,
             reading.storageGlucoseMgdl,
             rawMgdl,
             rate,
             sensorSerial,
+            source,
         )
+        if (mirrorToNative) {
+            mirrorIntoNative(sensorSerial, listOf(reading), logLabel, nativeFamily)
+        }
 
         val primaryMgdl = reading.primaryGlucoseMgdl
         val glucoseDisplay = if (Applic.unit == 1) {
@@ -174,9 +280,11 @@ object VirtualGlucoseSensorBridge {
         } else {
             primaryMgdl
         }
+        // Resolved: a follower publishes the upstream app's own final number
+        // (its calibrated value when it sends one), not a stock lane to calibrate.
         SuperGattCallback.processExternalCurrentReading(
             sensorSerial,
-            glucoseDisplay,
+            tk.glucodata.LiveReadingLanes.resolved(glucoseDisplay),
             rate,
             reading.timestampMs,
             sensorGen,

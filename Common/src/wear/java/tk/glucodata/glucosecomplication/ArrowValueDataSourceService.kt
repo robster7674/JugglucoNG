@@ -45,8 +45,8 @@ import tk.glucodata.Notify
 import java.lang.Math.min
 
 class ArrowValueDataSourceService: SuspendingComplicationDataSourceService()  {
-private var glview: GlucoseValue? =null
-private val iconView = GlucoseValue(150,150)
+private var glview: WearComplicationValue? =null
+private val iconView = WearComplicationValue(150,150)
 
     override fun onComplicationActivated( complicationInstanceId: Int, type: ComplicationType) {
         Log.d(LOG_ID, "onComplicationActivated(): $complicationInstanceId")
@@ -54,7 +54,7 @@ private val iconView = GlucoseValue(150,150)
     override fun onComplicationDeactivated(complicationInstanceId: Int) {
         Log.d(LOG_ID, "onComplicationDeactivated(): $complicationInstanceId")
     }
-fun getview(type: ComplicationType):GlucoseValue {
+fun getview(type: ComplicationType):WearComplicationValue {
      if(glview==null) {
         val width:Int
         val height:Int
@@ -69,9 +69,9 @@ fun getview(type: ComplicationType):GlucoseValue {
              width = 150
              height = 150
             }
-         glview= GlucoseValue(width,height)
+         glview= WearComplicationValue(width,height)
          }
-      return glview as GlucoseValue;
+      return glview as WearComplicationValue;
       }
     override fun getPreviewData(type: ComplicationType): ComplicationData {
 
@@ -94,11 +94,23 @@ fun getview(type: ComplicationType):GlucoseValue {
 			    }  */
             PHOTO_IMAGE -> {
                 Log.i(LOG_ID,"getPreviewData PHOTO_IMAGE")
-                val icon=Icon.createWithBitmap( getview(type).previewbitmap())
+                val preview = GlucoseComplicationData.previewReading()
+                val icon=Icon.createWithBitmap(
+                    ComplicationRenderer.valueWithArrowBitmap(
+                        VALUE_ARROW_PX, preview.text, preview.value, preview.rate,
+                        ComplicationRenderer.isMmol(),
+                    )
+                )
                 PhotoImageComplicationData.Builder(photoImage = icon, contentDescription = PlainComplicationText.Builder("Glucose+arrow").build()
                 ).setTapAction(tapAction).build()
             } 
             SHORT_TEXT -> GlucoseComplicationData.shortValueData(
+                reading,
+                "Glucose+arrow",
+                tapAction,
+                arrowIcon(reading),
+            )
+            LONG_TEXT -> GlucoseComplicationData.longTextData(
                 reading,
                 "Glucose+arrow",
                 tapAction,
@@ -114,7 +126,13 @@ fun getview(type: ComplicationType):GlucoseValue {
             //ComplicationType.SMALL_IMAGE -> 
             {
                Log.i(LOG_ID,"getPreviewData OTHER")
-                 val icon=Icon.createWithBitmap( getview(type).previewbitmap())
+                 val preview = GlucoseComplicationData.previewReading()
+                val icon=Icon.createWithBitmap(
+                    ComplicationRenderer.valueWithArrowBitmap(
+                        VALUE_ARROW_PX, preview.text, preview.value, preview.rate,
+                        ComplicationRenderer.isMmol(),
+                    )
+                )
                  SmallImageComplicationData.Builder(
                     smallImage = SmallImage.Builder( icon, SmallImageType.PHOTO).build(),
                     contentDescription = PlainComplicationText.Builder(text = "Glucose+arrow")
@@ -142,6 +160,14 @@ fun getview(type: ComplicationType):GlucoseValue {
               glucose?.let { arrowIcon(it) },
           )
       }
+      if (type == LONG_TEXT) {
+          return GlucoseComplicationData.longTextData(
+              glucose,
+              "Glucose Arrow+Value",
+              complicationPendingIntent,
+              glucose?.let { arrowIcon(it) },
+          )
+      }
       if (type == RANGED_VALUE) {
           return GlucoseComplicationData.rangedValueData(
               glucose,
@@ -152,12 +178,18 @@ fun getview(type: ComplicationType):GlucoseValue {
       }
       val bitmap=
       if(glucose==null) {
-         Log.i(LOG_ID,"glucose==null") 
-	      getview(type).getnovalue()
+         Log.i(LOG_ID,"glucose==null")
+         // No reading: an empty bitmap rather than the legacy renderer's, so
+         // this slot cannot drift back to the old geometry and colours.
+         ComplicationRenderer.noValueBitmap(VALUE_ARROW_PX)
          }
 	else {
          Log.i(LOG_ID,"glucose==${glucose.text}")
-      getview(type).getArrowValueBitmap(glucose.text,glucose.timeMillis,glucose.index,glucose.rate)
+      // Through ComplicationRenderer, so this slot uses the app's arrow angle
+      // and palette like the others rather than the legacy geometry.
+      ComplicationRenderer.valueWithArrowBitmap(
+          VALUE_ARROW_PX, glucose.text, glucose.value, glucose.rate, ComplicationRenderer.isMmol(),
+      )
 	}
 
 	val image=Icon.createWithBitmap(bitmap)
@@ -176,11 +208,22 @@ fun getview(type: ComplicationType):GlucoseValue {
 
     }
 
+    /**
+     * Just the arrow, drawn as a mask for the face to tint. The SHORT_TEXT and
+     * RANGED_VALUE forms already carry the value in their text field, so the
+     * time caption the ICON form uses would only shrink the arrow here.
+     */
     private fun arrowIcon(reading: GlucoseComplicationData.Reading): Icon =
-        Icon.createWithBitmap(iconView.getArrowTimeBitmap(reading.timeMillis, reading.rate))
+        Icon.createWithBitmap(
+            ComplicationRenderer.arrowBitmap(
+                ICON_PX, reading.rate, ComplicationRenderer.ICON_TINT,
+            )
+        )
 
     companion object {
         private const val LOG_ID = "ArrowValueDataSourceService"
+        private const val VALUE_ARROW_PX = 384
+        private const val ICON_PX = 256
    private val complicationDataSourceUpdateRequester = ComplicationDataSourceUpdateRequester.create( context=tk.glucodata.Applic.app, complicationDataSourceComponent = ComponentName(tk.glucodata.Applic.app,
        ArrowValueDataSourceService::class.java
    ))

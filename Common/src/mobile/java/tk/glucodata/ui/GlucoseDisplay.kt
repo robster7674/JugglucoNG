@@ -1,20 +1,12 @@
 package tk.glucodata.ui
 
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.TrendingDown
-import androidx.compose.material.icons.rounded.TrendingFlat
-import androidx.compose.material.icons.rounded.TrendingUp
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.withStyle
 import tk.glucodata.R
 import kotlin.math.abs
+import tk.glucodata.ui.symbols.Symbols
 
 // Helper to format timestamps or date strings into "Mon 20.05.2024 14:30"
 fun formatSensorTime(rawTime: String): String {
@@ -74,9 +66,9 @@ fun formatSensorTime(rawTime: String): String {
 
 fun getTrendIcon(rate: Float, modifier: Modifier = Modifier): ImageVector =
     when {
-        rate > 0.5f -> Icons.Rounded.TrendingUp
-        rate < -0.5f -> Icons.Rounded.TrendingDown
-        else -> Icons.Rounded.TrendingFlat
+        rate > 0.5f -> Symbols.TrendingUpFilled
+        rate < -0.5f -> Symbols.TrendingDownFilled
+        else -> Symbols.TrendingFlatFilled
     }
 
 @Composable
@@ -97,6 +89,9 @@ fun getDisplayValues(
     val isMmol = if (unit.isNotEmpty()) tk.glucodata.ui.util.GlucoseFormatter.isMmol(unit) else tk.glucodata.ui.util.GlucoseFormatter.isMmolApp()
     val hideInitialWhenCalibrated = calibratedValue != null &&
         tk.glucodata.data.calibration.CalibrationManager.shouldHideInitialWhenCalibrated()
+    // Rows, the hero and the chart tooltip pass the point's own record when it
+    // has one (SealedGlucoseValue, the chart's main line), so equality says it.
+    val calibratedIsRecorded = calibratedValue != null && point.sealedDisplayValue == calibratedValue
     return DisplayValueResolver.resolve(
         autoValue = point.value,
         rawValue = point.rawValue,
@@ -104,43 +99,10 @@ fun getDisplayValues(
         isMmol = isMmol,
         unitLabel = unit,
         calibratedValue = calibratedValue,
-        hideInitialWhenCalibrated = hideInitialWhenCalibrated
+        hideInitialWhenCalibrated = hideInitialWhenCalibrated,
+        calibratedIsRecorded = calibratedIsRecorded
     )
 }
 
-fun buildGlucoseString(
-    dvs: DisplayValues,
-    primaryColor: Color,
-    secondaryColor: Color,
-    unitColor: Color,
-    includeUnit: Boolean = false,
-    unit: String = "",
-    tertiaryColor: Color? = null
-): AnnotatedString {
-    return buildAnnotatedString {
-        withStyle(SpanStyle(color = primaryColor)) {
-            append(dvs.primaryStr)
-
-            // If single value, append unit here if requested
-            if (includeUnit && dvs.secondaryStr == null) {
-                append(" ")
-                withStyle(SpanStyle(color = unitColor)) {
-                    append(unit)
-                }
-            }
-        }
-        if (dvs.secondaryStr != null) {
-            append(" · ")
-            withStyle(SpanStyle(color = secondaryColor)) {
-                append(dvs.secondaryStr)
-            }
-        }
-        // Tertiary value (when 3 values exist)
-        if (dvs.tertiaryStr != null) {
-            append(" · ")
-            withStyle(SpanStyle(color = tertiaryColor ?: secondaryColor.copy(alpha = 0.5f))) {
-                append(dvs.tertiaryStr)
-            }
-        }
-    }
-}
+// buildGlucoseString moved to src/main (GlucoseValueText.kt), same package, so
+// the watch renders the auto/raw lanes with the identical span hierarchy.

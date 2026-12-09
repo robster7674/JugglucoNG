@@ -7,6 +7,26 @@ import org.junit.Test
 
 class OttaiLifetimeTests {
     @Test
+    fun v3EpochSecondsAreNormalizedToPersistenceMilliseconds() {
+        assertEquals(1_787_489_036_000L, normalizeOttaiActiveTimeMs(1_787_489_036L))
+        assertEquals(1_787_489_036_000L, normalizeOttaiActiveTimeMs(1_787_489_036_000L))
+        assertEquals(0L, normalizeOttaiActiveTimeMs(0L))
+    }
+
+    @Test
+    fun impossibleLifetimeValuesCannotProduceFarFutureEndDates() {
+        assertEquals(28L * DAY_MS, OttaiConstants.sanitizeActiveExpireMs(28L * DAY_MS))
+        assertEquals(0L, OttaiConstants.sanitizeActiveExpireMs(4_204_901_547_000L))
+        assertEquals(
+            OttaiConstants.DEFAULT_ACTIVE_EXPIRE_MS,
+            OttaiConstants.expectedLifetimeMs(
+                cloudActiveExpireMs = 4_204_901_547_000L,
+                acceptedMaxActiveMs = 0L,
+            ),
+        )
+    }
+
+    @Test
     fun activationNegotiatesDownToCloudRatedLifetime() {
         val cloudFourteenDays = 14L * DAY_MS
 
@@ -142,6 +162,13 @@ class OttaiLifetimeTests {
         assertTrue(OttaiConstants.shouldStartActivation(commandStatus = 2, explicitlyRequested = true))
         assertFalse(OttaiConstants.shouldStartActivation(commandStatus = 3, explicitlyRequested = true))
         assertFalse(OttaiConstants.shouldStartActivation(commandStatus = 4, explicitlyRequested = true))
+    }
+
+    @Test
+    fun cnAndSyaiActivationRequireNfcWakeButGlobalOttaiDoesNot() {
+        assertTrue(OttaiConstants.requiresNfcActivationWake(OttaiConstants.API_BASE))
+        assertTrue(OttaiConstants.requiresNfcActivationWake(OttaiConstants.API_BASE_SYAI))
+        assertFalse(OttaiConstants.requiresNfcActivationWake(OttaiConstants.API_BASE_GLOBAL))
     }
 
     @Test

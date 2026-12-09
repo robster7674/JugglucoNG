@@ -139,6 +139,10 @@ public class Natives {
 
         public static native String resolveFullSensorName(String sensorId);
 
+        public static native int getSensorIndex(String sensorId);
+
+        public static native int getSensorIndexFromDataPtr(long dataptr);
+
         public static native void freedataptr(long dataptr);
 
         public static native void setDeviceAddress(long dataptr, String deviceAddress);
@@ -160,6 +164,8 @@ public class Natives {
         public static native void setcurrentsensor(String name);
 
         public static native String lastsensorname();
+        /** Native current only; unlike {@link #lastsensorname()} no fallback to the last sensor. */
+        public static native String currentsensorname();
 
         public static native long laststarttime();
 
@@ -388,6 +394,8 @@ public class Natives {
 
         public static native int backuphostNr();
 
+        public static native int activeBackupHostNr();
+
         public static native String[] getbackupIPs(int pos);
 
         public static native boolean getbackupHasHostname(int pos);
@@ -397,6 +405,8 @@ public class Natives {
         public static native String getbackuppassword(int pos);
 
         public static native boolean isWearOS(int pos);
+
+        public static native boolean isBackupHostPending(int pos);
 
         public static native int changebackuphost(int pos, String[] names, int nr, boolean detect, String port,
                         boolean nums, boolean stream, boolean scans, boolean recover, boolean receive,
@@ -434,9 +444,24 @@ public class Natives {
 
         public static native void wakebackup();
 
+        public static native String probeCloneRecovery(int allindex);
+
+        public static native String startCloneRecovery(int allindex, String modeWire,
+                        boolean includeJournal, boolean recoverFromReceiver);
+
+        public static native String cancelCloneRecovery(int allindex);
+
+        public static native String cloneRecoveryStatus(int allindex);
+
+        /** Called by the durable Java recovery scheduler after preparation or backoff. */
+        public static native boolean wakeCloneRecovery(String iceLabel);
+
         public static native void wakestreamhereonly();
 
         public static native void wakehereonly();
+
+        /** A new reading for Clone, without reconnecting; see wakebackup() for that. */
+        public static native void wakestreamonly();
 
         public static native void resetbackuphost(int pos);
 
@@ -449,6 +474,8 @@ public class Natives {
         public static native String getreceiveport();
 
         public static native void networkpresent();
+
+        public static native void networkhandover();
 
         public static native void networkabsent();
 
@@ -696,6 +723,8 @@ public class Natives {
         public static native void closedynlib();
 
         public static native strGlucose lastglucose();
+        /** Latest valid stream reading for this sensor only; never falls back to a peer. */
+        public static native strGlucose lastglucoseForSensor(String sensorName);
 
         public static native long[] getGlucoseHistory(long starttime);
 
@@ -705,6 +734,17 @@ public class Natives {
          * Returns null if sensor not found or has no data.
          */
         public static native long[] getGlucoseHistoryForSensor(String sensorName, long starttime);
+
+        /**
+         * Libre 1/2 only: the sensor's own 15-minute history (FRAM, or the history
+         * values a BLE packet carries) as stored, [time_sec, mgdl*10, ...]; null for
+         * any other sensor. getGlucoseHistoryForSensor already exports it as the Raw
+         * lane; this tells a re-sync which stored rows were history rows.
+         */
+        public static native long[] getSensorHistoryLane(String sensorName, long starttime);
+
+        /** Whether getGlucoseHistoryForSensor exports this sensor as Stream (Auto) and History (Raw). */
+        public static native boolean hasSensorHistoryLane(long dataptr);
 
         public static native byte[] getmynetinfo(String name, boolean create, int watchhassensor, boolean galaxy,
                         int setnums);
@@ -719,7 +759,28 @@ public class Natives {
 
         public static native boolean addGlucoseStreamWithTemp(long time, float glucose, float temperatureC, String sensorId);
 
+        public static native int addGlucoseStreamBatchWithTemp(long[] times, float[] glucoses, float[] temperatures, String sensorId);
+
         public static native boolean addGlucoseStreamWithRawTemp(long time, float glucose, float rawGlucose, float temperatureC, String sensorId);
+
+        /**
+         * Batched sibling of {@link #addGlucoseStreamWithRawTemp}: same
+         * overwrite semantics for raw and temperature, but the shell resolve,
+         * state seeding, stream-cursor rewind and setstreaming happen once for
+         * the whole array instead of once per reading. Use this for any history
+         * mirror; the single-reading form is for live readings only.
+         * Arrays must be equal length; returns the number of samples stored.
+         */
+        public static native int addGlucoseStreamBatchWithRawTemp(long[] times, float[] glucoses, float[] raws, float[] temperatures, String sensorId);
+
+        /** Import managed Wear history. Local/unknown populated records retain their
+         * origin and occupied samples even while disconnected. Proven peer-only records
+         * retain ordinary import behavior. The provenance check and import are atomic
+         * with local writes; localOwner also forces gap-only import during warm-up. */
+        public static native int importWearGlucoseStreamBatchWithRawTemp(long[] times, float[] glucoses, float[] raws, float[] temperatures, String sensorId, boolean localOwner);
+
+        /** Stores an upstream final primary with persisted per-reading provenance. */
+        public static native int addResolvedGlucoseStreamBatchWithRawTemp(long[] times, float[] glucoses, float[] raws, float[] temperatures, String sensorId);
 
         public static native long ensureSensorShell(String sensorId, long startTimeSec);
 
@@ -728,6 +789,11 @@ public class Natives {
         // Set a direct-stream sensor's wear duration (days) by id -> info->wearduration2,
         // so the main graph's sensor-end reflects the real activated lifetime (Ottai).
         public static native void setSensorWearDays(String sensorId, int days);
+        /** ManagedSensorUiFamily.nativeCode; 0 clears. Travels in info.dat, so a Clone receiver sees it. */
+        public static native void setSensorManagedFamily(String sensorId, int code);
+        public static native int getSensorManagedFamily(long dataptr);
+        /** Updates an existing native record without allocating a BLE stream pointer. */
+        public static native boolean setSensorViewMode(String sensorId, int mode);
 
         public static native boolean hasSensorStreamCapacity(String sensorId, int minimumRecords);
 
@@ -766,6 +832,7 @@ public class Natives {
         public static native void setshownumbers(boolean val);
 
         public static native String getsensortext(long dataptr);
+        public static native int getSensorErrorCode(long dataptr);
 
         public static native void reenableStreaming();
 
@@ -952,12 +1019,6 @@ public class Natives {
 
         public static native boolean getlibrelinkused();
 
-        public static native String[] everSenseRecepters();
-
-        public static native boolean geteverSensebroadcast();
-
-        public static native void seteverSenseRecepters(String[] jnames);
-
         public static native String[] xdripRecepters();
 
         public static native void setxdripRecepters(String[] jnames);
@@ -996,7 +1057,18 @@ public class Natives {
 
         public static native void finishSensor(long dataptr);
 
+        public static native boolean removeSensorById(String sensorId);
+
+        public static native boolean finishSensorById(String sensorId);
+        /** Why activeSensors leaves this sensor out ("listed" when it does not). */
+        public static native String activeSensorReason(String sensorId);
+        /** True when every native slot of this id is finished or removed; false for an id native does not know. */
+        public static native boolean sensorFinishedById(String sensorId);
+
         public static native void unfinishSensor(long dataptr);
+
+        /** Reactivates every native slot of this id, including one removed by the user; false for an unknown id. */
+        public static native boolean unfinishSensorById(String sensorId);
 
         public static native long manualLibreAccountIDnumber();
 
@@ -1012,6 +1084,16 @@ public class Natives {
 
         public static native int getsslport();
 
+        /**
+         * Port the plain-HTTP web server listens on. The setting was always in the native
+         * settings file and always honoured by the desktop build; both Android start sites
+         * passed the compile-time default instead, so it could not be changed from the
+         * phone. Setting it rebinds a running server on a background thread.
+         */
+        public static native int getxdripport();
+
+        public static native void setxdripport(int val);
+
         public static native void setsaytreatments(boolean val);
 
         public static native boolean getsaytreatments();
@@ -1025,6 +1107,13 @@ public class Natives {
         public static native void setNightUploader(String jurl, String Secret, boolean active, boolean v3);
 
         public static native void wakeuploader();
+
+        /**
+         * A journal entry was written, changed or deleted. Wakes the treatments branch of
+         * the uploader on its own reason, so a dose no longer waits for a calibration or a
+         * backup to come along and wake it by accident.
+         */
+        public static native void waketreatments();
 
         public static native boolean wakeNightscoutForLiveReading(String source, long timestampMillis);
 
@@ -1065,6 +1154,11 @@ public class Natives {
         public static native void setnovopenttimeandtype(long time, int type, String serial);
 
         public static native String mirrorStatus(int allindex);
+        public static native int getCloneConnectionTransport(String connectionIdentity);
+        public static native String getCloneRendezvousHost(int allindex);
+        public static native int getCloneRendezvousPort(int allindex);
+        public static native int getCloneRendezvousCertificateVerification(int allindex);
+        public static native int getCloneSignalingSource(int allindex);
 
         public static native void setWearosdefaults(String jident, boolean galaxy);
 
@@ -1122,6 +1216,11 @@ public class Natives {
 
         public static native boolean getLibreIsViewed();
 
+        /** LibreView: stop uploading a Libre 2 sensor's readings at its official end. */
+        public static native void setLibreOfficialEnd(boolean val);
+
+        public static native boolean getLibreOfficialEnd();
+
         public static native void setRTL(boolean val);
 
         public static native boolean getRTL();
@@ -1165,6 +1264,7 @@ public class Natives {
         public static native void setpostTreatments(boolean val);
 
         public static native long getSensorStartmsec(long dataptr);
+        public static native int getSensorWarmupMinutes(long dataptr);
 
         public static native long getSensorStartmsecFromSensorptr(long sensorptr);
 
@@ -1212,6 +1312,8 @@ public class Natives {
         public static native boolean gethidefloatinJuggluco();
 
         public static native boolean getHostDeactivated(int pos);
+
+        public static native void prepareHostDeactivation(int pos);
 
         public static native void setHostDeactivated(int pos, boolean val);
 
@@ -1284,6 +1386,9 @@ public class Natives {
 
         public static native byte[] getDexbackfillcmd(long dataptr);
 
+        /** {last reading received without a gap before it, newest reading}, as stream indices. */
+        public static native int[] dexBackfillState(long dataptr);
+
         public static native boolean dexbackfill(long dataptr, byte[] bluetoothdata);
 
         public static native byte[] makeRound3bytes(long dataptr);
@@ -1291,6 +1396,12 @@ public class Natives {
         public static native byte[] dexChallenger(byte[] data);
 
         public static native boolean isAuthenticated(long dataptr);
+
+        public static native String dexPairingCode(long dataptr);
+        /** The scan a Dexcom record was set up from, for replaying on the watch. */
+        public static native String dexScanPayload(long dataptr);
+        public static native long[] dexPeerAnchor(long dataptr);
+        public static native String addDexcomScanFromPeer(String scan, long[] anchor);
 
         public static native int getDexCertSize(byte[] ar);
 
@@ -1301,8 +1412,6 @@ public class Natives {
         public static native boolean dexCandidate(long dataptr, String deviceName, String address);
 
         public static native void dexEndBackfill(long dataptr);
-
-        public static native void EverSenseClear(long dataptr);
 
         public static native void setdexcomPredict(boolean val);
 
@@ -1503,6 +1612,19 @@ public class Natives {
 
         public static native long accuProcessData(long dataptr, byte[] value, long mmsec);
 
+        // CareSens Air (cpp/air/java.cpp)
+        public static native long airProcessData(long dataptr, byte[] value, long[] msecptr);
+
+        public static native int airGetLast(long dataptr);
+
+        public static native boolean airSaveSensorInfo(long dataptr, byte[] value);
+
+        public static native boolean airSaveSensorInfo2(long dataptr, byte[] value);
+
+        public static native void airSaveStartSensor(long dataptr, float eapp, float vref, int elapsedSecs);
+
+        public static native byte[] airGetPin(long dataptr);
+
         /**
          * Pass as {@code trendByte} when the AiDex frame carried no trend field — the direct F003
          * live frame does not, only the 0x11 broadcast sample does. Native stores NaN for the rate
@@ -1538,6 +1660,7 @@ public class Natives {
 
         /** Returns timestamp millis, mg/dL tenths, and recent-legacy flag for a newly accepted reading. */
         public static native long[] GlucoseMeterSaveResult(int meterIndex, byte[] value);
+        public static native long[] GlucoseMeterSaveDecodedResult(int meterIndex, long timestampMillis, int mgdlTenths);
 
         public static native boolean GlucoseMeterProcessContext(int meterIndex, byte[] value);
 
@@ -1596,6 +1719,15 @@ public class Natives {
         public static native void setTurnPassword(int pos, String jpassword);
 
         public static native void setTurnPort(int pos, int port);
+
+        public static native void setTurnServer(int pos, String host, int port, String username, String password);
+
+        public static native void setCloneICEConfig(String rendezvousHost, int rendezvousPort,
+                                                     boolean useTurnForStun,
+                                                     boolean verifyRendezvousCertificate,
+                                                     boolean useLocalDiscovery,
+                                                     boolean preferIPv4,
+                                                     boolean allowFallbackServers);
 
         public static native int TurnServerNR();
 

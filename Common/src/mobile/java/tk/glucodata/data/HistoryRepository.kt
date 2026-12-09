@@ -1,29 +1,39 @@
 package tk.glucodata.data
 
+import tk.glucodata.ui.util.toSharedGlucosePoint
 import android.content.Context
 import android.util.Log
+import tk.glucodata.chart.MainSensorOwnership
 import androidx.annotation.Keep
 import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CoroutineScope
 import tk.glucodata.Applic
 import tk.glucodata.BatteryTrace
+import tk.glucodata.CloneSensorRegistry
+import tk.glucodata.GlucoseReadingSource
+import tk.glucodata.HistorySourceProvenance
 import tk.glucodata.Natives
 import tk.glucodata.SensorIdentity
 import tk.glucodata.UiRefreshBus
+import tk.glucodata.XdripBackfill
+import tk.glucodata.share.DexcomShareBackfillTrend
+import tk.glucodata.share.DexcomShareSettings
+import tk.glucodata.share.DexcomShareUploader
+import tk.glucodata.share.lumiflex.LumiflexCloudSettings
+import tk.glucodata.share.lumiflex.LumiflexCloudUploader
 import tk.glucodata.data.calibration.CalibrationManager
 import tk.glucodata.ui.GlucosePoint
 import tk.glucodata.ui.util.GlucoseFormatter
 import tk.glucodata.ui.util.inDisplayUnit
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.HashMap
 import java.util.LinkedHashSet
-import java.util.Locale
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -34,10 +44,13 @@ import kotlin.concurrent.withLock
  * - Backfilling ALL existing history from ALL active sensors on first run
  * - Querying history for chart display (per-sensor or all)
  */
-class HistoryRepository(context: Context = Applic.app) {
-    
-    private val database = HistoryDatabase.getInstance(context)
+class HistoryRepository internal constructor(private val database: HistoryDatabase) {
+    @JvmOverloads
+    constructor(context: Context = Applic.app) : this(HistoryDatabase.getInstance(context))
+
     private val dao = database.historyDao()
+    private val uncertaintyDao = database.readingUncertaintyDao()
+    private val displayDao = database.readingDisplayDao()
 
     private fun resolveQuerySensorSerials(sensorSerial: String?): List<String> =
         SensorIdentity.resolveRoomQuerySensorIds(sensorSerial)
@@ -54,21 +67,148 @@ class HistoryRepository(context: Context = Applic.app) {
     
     companion object {
         private const val TAG = "HistoryRepo"
+
+        @Volatile
+        private var timestampIndexTracker: HistoryTimestampIndexTracker? = null
+
+        /** The one timestamp index for the database; see [HistoryTimestampIndexTracker]. */
+        internal fun timestampIndex(dao: HistoryDao): HistoryTimestampIndexTracker =
+            timestampIndexTracker ?: synchronized(this) {
+                timestampIndexTracker ?: HistoryTimestampIndexTracker(dao).also { timestampIndexTracker = it }
+            }
+
+        /** Drops the shared index, so the next [timestampIndex] call binds to a test's database. */
+        @androidx.annotation.VisibleForTesting
+        internal fun resetTimestampIndexForTests() {
+            synchronized(this) { timestampIndexTracker = null }
+        }
+
+        /**
+         * Every serial a sensor's rows may be stored under: the id the caller
+         * holds, the ids Room queries resolve it to, and the native names the
+         * sync wrote with. Order is kept so logs read naturally; blanks and
+         * repeats are dropped.
+         */
+        internal fun historyDeletionTargets(
+            serial: String,
+            roomQueryIds: List<String>,
+            nativeNames: List<String>,
+        ): List<String> {
+            val targets = LinkedHashSet<String>()
+            (listOf(serial) + roomQueryIds + nativeNames)
+                .map(String::trim)
+                .filter(String::isNotEmpty)
+                .forEach(targets::add)
+            return targets.toList()
+        }
         private const val SENSOR_MINUTE_BUCKET_MS = 60_000L
         private const val NATIVE_BACKFILL_OVERLAP_MS = 6L * 60L * 60L * 1000L
         private const val HISTORY_COVERAGE_TOLERANCE_MS = 5L * 60L * 1000L
         private const val BACKFILL_RETRY_COOLDOWN_MS = 2L * 60L * 1000L
         private const val NATIVE_BACKFILL_INSERT_CHUNK = 1_000
         private const val DELETED_TIMESTAMP_QUERY_CHUNK = 900
+
+        /**
+         * How far ahead of the clock a reading may be before it is worth saying so.
+         *
+         * A sensor's sample can legitimately be dated a few seconds ahead — clocks
+         * drift, the driver rounds to the second, the write lands after the sample
+         * time it names. A whole minute ahead is not that; it means whatever
+         * produced the row is working from a different clock than the phone, and
+         * the reading will render under a minute label the user has not reached
+         * yet.
+         *
+         * Kept out of the write path's decisions on purpose: the reading is still
+         * stored exactly as given. Inventing or shifting a glucose timestamp to
+         * make a label look right would be far worse than a wrong label.
+         */
+        private const val FUTURE_TIMESTAMP_REPORT_MS = 45_000L
+        private val futureTimestampLastReportMs = HashMap<String, Long>()
+
+        private var lastCompositionReportMs = 0L
+
+        /**
+         * Reports which sensor each of the newest points came from, once a minute.
+         *
+         * The dashboard line is merged across sensors, and the chart starts a new
+         * segment whenever the sensor changes — so a line that alternates between
+         * two sensors minute by minute draws as a row of disconnected fragments,
+         * which looks exactly like missing data and is not. This says which of the
+         * two is happening without needing a guess: if the tail is one serial, the
+         * gaps are real dropouts; if it alternates, they are seams.
+         */
+        @JvmStatic
+        fun reportRecentSensorComposition(points: List<GlucosePoint>) {
+            if (points.isEmpty()) return
+            val nowMs = System.currentTimeMillis()
+            synchronized(futureTimestampLastReportMs) {
+                if ((nowMs - lastCompositionReportMs) < 60_000L) return
+                lastCompositionReportMs = nowMs
+            }
+            val tail = points.takeLast(12)
+            val runs = StringBuilder()
+            var currentSerial: String? = null
+            var runLength = 0
+            fun flush() {
+                if (runLength > 0) runs.append(currentSerial ?: "null").append('x').append(runLength).append(' ')
+            }
+            tail.forEach { point ->
+                if (point.sensorSerial != currentSerial) {
+                    flush()
+                    currentSerial = point.sensorSerial
+                    runLength = 0
+                }
+                runLength++
+            }
+            flush()
+            val newest = tail.last()
+            Log.i(
+                TAG,
+                "dashboard tail: total=${points.size} newest=${formatMinute(newest.timestamp)} " +
+                    "(${newest.timestamp}, serial=${newest.sensorSerial}) clock=${formatMinute(nowMs)} " +
+                    "runs=[${runs.toString().trim()}]"
+            )
+        }
+
+        /**
+         * Reports a reading dated meaningfully ahead of the phone's clock, at most
+         * once a minute per sensor, naming who wrote it.
+         */
+        @JvmStatic
+        fun reportIfFutureTimestamp(sensorSerial: String, timestamp: Long, writer: String) {
+            val nowMs = System.currentTimeMillis()
+            val aheadMs = timestamp - nowMs
+            if (aheadMs < FUTURE_TIMESTAMP_REPORT_MS) return
+            synchronized(futureTimestampLastReportMs) {
+                val last = futureTimestampLastReportMs[sensorSerial] ?: 0L
+                if ((nowMs - last) < 60_000L) return
+                futureTimestampLastReportMs[sensorSerial] = nowMs
+            }
+            Log.w(
+                TAG,
+                "future reading: sensor=$sensorSerial writer=$writer " +
+                    "stamped=$timestamp now=$nowMs ahead=${aheadMs}ms " +
+                    "(row will show as ${formatMinute(timestamp)} while the clock reads ${formatMinute(nowMs)})"
+            )
+        }
+
         const val IMPORTED_SENSOR_SERIAL = "__imported_csv__"
         private val IMPORTED_HISTORY_SENSOR_SERIALS = listOf(
             IMPORTED_SENSOR_SERIAL,
             "imported",
             "unknown"
         )
-        private val TIME_FORMATTER = object : ThreadLocal<SimpleDateFormat>() {
-            override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
-        }
+
+        /** A row no sensor owns: imported, or stored before the serial was known. */
+        fun isImportedHistorySerial(serial: String): Boolean = serial in IMPORTED_HISTORY_SENSOR_SERIALS
+
+        /**
+         * "HH:mm" for a reading's time string, which exactly one place reads —
+         * the chart tooltip — and which is produced for every reading on every
+         * emission. See [tk.glucodata.MinuteTimeFormat] for why it is a table
+         * keyed by local minute of the day rather than a cache keyed by minute.
+         */
+        private fun formatMinute(timestamp: Long): String = tk.glucodata.MinuteTimeFormat.format(timestamp)
         private val backfillLock = ReentrantLock()
         private val backfillFinished = backfillLock.newCondition()
         private val backfilledSensorStartMs = HashMap<String, Long>()
@@ -198,7 +338,7 @@ class HistoryRepository(context: Context = Applic.app) {
                     emptyList()
                 }
                 uiPoints.inDisplayUnit(isMmol).map { p ->
-                    tk.glucodata.GlucosePoint(p.timestamp, p.value, p.rawValue)
+                    p.toSharedGlucosePoint()
                 }
             }
         }
@@ -224,10 +364,26 @@ class HistoryRepository(context: Context = Applic.app) {
                 HistoryRepository()
                     .getHistoryForDisplaySensor(serial, startTime)
                     .inDisplayUnit(isMmol)
-                    .map { p -> tk.glucodata.GlucosePoint(p.timestamp, p.value, p.rawValue) }
+                    .map { p ->
+                        p.toSharedGlucosePoint()
+                    }
             }
         }
         
+        /**
+         * Blocking ownership for shared/main renderers, so the notification
+         * resolves who is main at each minute from the same record the
+         * dashboard does rather than approximating it.
+         */
+        @Keep
+        @JvmStatic
+        fun getMainSensorOwnershipForNotification(startTime: Long): MainSensorOwnership {
+            return kotlinx.coroutines.runBlocking {
+                runCatching { HistoryRepository().mainSensorOwnership(startTime = startTime) }
+                    .getOrDefault(MainSensorOwnership.NONE)
+            }
+        }
+
         /**
          * Blocking version for Notify.java returning raw mg/dL.
          * Filters by main sensor serial.
@@ -244,7 +400,7 @@ class HistoryRepository(context: Context = Applic.app) {
                     emptyList()
                 }
                 uiPoints.map { p ->
-                    tk.glucodata.GlucosePoint(p.timestamp, p.value, p.rawValue)
+                    p.toSharedGlucosePoint()
                 }
             }
         }
@@ -332,11 +488,40 @@ class HistoryRepository(context: Context = Applic.app) {
         }
 
         @JvmStatic
+        fun storeReadingWithSourceAsync(
+            timestamp: Long,
+            value: Float,
+            rawValue: Float,
+            rate: Float,
+            sensorSerial: String,
+            source: String
+        ) {
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                HistoryRepository().storeReading(timestamp, value, rawValue, rate, sensorSerial, source)
+            }
+        }
+
+        @JvmStatic
         fun storeHistoryBatchAsync(
             sensorSerial: String,
             timestamps: LongArray,
             values: FloatArray,
             rawValues: FloatArray
+        ) = storeHistoryBatchWithSourceAsync(
+            sensorSerial,
+            timestamps,
+            values,
+            rawValues,
+            GlucoseReadingSource.SENSOR,
+        )
+
+        @JvmStatic
+        fun storeHistoryBatchWithSourceAsync(
+            sensorSerial: String,
+            timestamps: LongArray,
+            values: FloatArray,
+            rawValues: FloatArray,
+            source: String
         ) {
             val roomSerial = SensorIdentity.resolveRoomStorageSensorId(sensorSerial) ?: sensorSerial
             if (roomSerial.isBlank()) return
@@ -363,7 +548,8 @@ class HistoryRepository(context: Context = Applic.app) {
                         sensorSerial = roomSerial,
                         value = if (value.isFinite()) value else 0f,
                         rawValue = if (rawValue.isFinite()) rawValue else 0f,
-                        rate = null
+                        rate = null,
+                        source = source,
                     )
                 )
             }
@@ -379,6 +565,22 @@ class HistoryRepository(context: Context = Applic.app) {
             timestamps: LongArray,
             values: FloatArray,
             rawValues: FloatArray
+        ): Boolean = storeHistoryBatchWithSourceBlocking(
+            sensorSerial,
+            timestamps,
+            values,
+            rawValues,
+            GlucoseReadingSource.SENSOR,
+        )
+
+        @Keep
+        @JvmStatic
+        fun storeHistoryBatchWithSourceBlocking(
+            sensorSerial: String,
+            timestamps: LongArray,
+            values: FloatArray,
+            rawValues: FloatArray,
+            source: String
         ): Boolean {
             val roomSerial = SensorIdentity.resolveRoomStorageSensorId(sensorSerial) ?: sensorSerial
             if (roomSerial.isBlank()) return false
@@ -407,15 +609,25 @@ class HistoryRepository(context: Context = Applic.app) {
                                 sensorSerial = roomSerial,
                                 value = if (value.isFinite()) value else 0f,
                                 rawValue = if (rawValue.isFinite()) rawValue else 0f,
-                                rate = null
+                                rate = null,
+                                source = source,
                             )
                         )
                     }
-                    HistoryRepository().storeReadingsReplacingSensorBuckets(
+                    val repository = HistoryRepository()
+                    val stored = repository.storeReadingsReplacingSensorBuckets(
                         sensorSerial = roomSerial,
                         readings = readings,
                         bucketDurationMs = SENSOR_MINUTE_BUCKET_MS,
+                        invalidateAutoDisplayRecords = runCatching {
+                            tk.glucodata.drivers.ManagedSensorRuntime.integratesUserCalibration(sensorSerial, false) ||
+                                tk.glucodata.drivers.ManagedSensorRuntime.rewritesAutoHistory(sensorSerial)
+                        }.getOrDefault(false),
+                        invalidateRawDisplayRecords = runCatching {
+                            tk.glucodata.drivers.ManagedSensorRuntime.integratesUserCalibration(sensorSerial, true)
+                        }.getOrDefault(false),
                     )
+                    stored
                 }.also { stored ->
                     if (stored) {
                         UiRefreshBus.requestDataRefresh()
@@ -433,7 +645,14 @@ class HistoryRepository(context: Context = Applic.app) {
      * Values should be in mg/dL (will be converted on display).
      * Uses main sensor serial if none specified.
      */
-    suspend fun storeReading(timestamp: Long, value: Float, rawValue: Float, rate: Float, sensorSerial: String? = null) {
+    suspend fun storeReading(
+        timestamp: Long,
+        value: Float,
+        rawValue: Float,
+        rate: Float,
+        sensorSerial: String? = null,
+        source: String = GlucoseReadingSource.SENSOR,
+    ) {
         // Don't store invalid readings
         if (value <= 0 && rawValue <= 0) return
         
@@ -442,19 +661,19 @@ class HistoryRepository(context: Context = Applic.app) {
             ?: Natives.lastsensorname()
             ?: "unknown"
         val serial = SensorIdentity.resolveRoomStorageSensorId(rawSerial) ?: rawSerial
-        val storedValue = maybeProjectCalibratedValueForStorage(
-            sensorSerial = serial,
-            timestamp = timestamp,
-            value = value,
-            rawValue = rawValue
-        )
+        // The sensor's own numbers, stored as measured. A calibrated projection
+        // used to be written into `value` here, which made the stored reading a
+        // function of whatever calibration happened to be configured at the
+        // moment it arrived; the projection is now recorded beside it instead.
         val reading = HistoryReading(
             timestamp = timestamp,
             sensorSerial = serial,
-            value = storedValue,
+            value = value,
             rawValue = rawValue,
-            rate = rate
+            rate = rate,
+            source = source,
         )
+        reportIfFutureTimestamp(serial, timestamp, writer = "storeReading")
         withContext(Dispatchers.IO) {
             try {
                 if (dao.isReadingDeleted(serial, timestamp) > 0) {
@@ -462,6 +681,12 @@ class HistoryRepository(context: Context = Applic.app) {
                     return@withContext
                 }
                 database.withTransaction {
+                    val bucketStart = (timestamp / SENSOR_MINUTE_BUCKET_MS) * SENSOR_MINUTE_BUCKET_MS
+                    val existing = dao.getSensorReadingsInTimeRange(
+                        sensorSerial = serial,
+                        startTimeInclusive = bucketStart,
+                        endTimeExclusive = bucketStart + SENSOR_MINUTE_BUCKET_MS,
+                    ).firstOrNull { it.timestamp == timestamp }
                     deleteSensorRowsInBucketRanges(
                         sensorSerial = serial,
                         bucketDurationMs = SENSOR_MINUTE_BUCKET_MS,
@@ -472,7 +697,15 @@ class HistoryRepository(context: Context = Applic.app) {
                             )
                         )
                     )
-                    dao.insert(reading)
+                    dao.insert(
+                        reading.copy(
+                            source = HistorySourceProvenance.stableSource(existing?.source, reading.source),
+                            firstStoredAt = HistorySourceProvenance.stableFirstStoredAt(
+                                existing?.firstStoredAt,
+                                reading.firstStoredAt,
+                            ),
+                        )
+                    )
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error storing reading", e)
@@ -489,31 +722,60 @@ class HistoryRepository(context: Context = Applic.app) {
         }
     }
 
-    private fun maybeProjectCalibratedValueForStorage(
-        sensorSerial: String,
-        timestamp: Long,
-        value: Float,
-        rawValue: Float
-    ): Float {
-        if (!CalibrationManager.shouldOverwriteSensorValues()) return value
 
-        val viewMode = resolveSensorViewMode(sensorSerial)
-        if (viewMode == 1 || viewMode == 3) return value
-        if (viewMode != 0 && viewMode != 2) return value
-        if (!CalibrationManager.hasActiveCalibration(false, sensorSerial)) return value
-
-        val baseValue = value
-        if (!baseValue.isFinite() || baseValue <= 0f) return value
-
-        val calibrated = CalibrationManager.getCalibratedValue(
-            value = baseValue,
-            timestamp = timestamp,
-            isRawMode = false,
-            sensorIdOverride = sensorSerial
-        )
-        return if (calibrated.isFinite() && calibrated > 0f) calibrated else value
+    /**
+     * Hands a stored batch to every exchange output that needs history: the xDrip broadcast, so
+     * readings missed live still reach AAPS, and Dexcom Share, so a disconnect does not leave a
+     * hole in the shared stream.
+     */
+    private fun forwardBackfillToExchanges(readings: List<HistoryReading>) {
+        readings.groupBy(HistoryReading::sensorSerial).forEach { (serial, rows) ->
+            val backfillRows = rows.map {
+                XdripBackfill.Row(it.timestamp, it.value, it.rawValue, it.rate, it.firstStoredAt)
+            }
+            XdripBackfill.onHistoryStored(serial, backfillRows)
+            // Resolving a row to the value a live send would carry costs a native snapshot,
+            // smoothing and calibration per row, so it is skipped for the many users who never
+            // switch Share on. The uploader checks the same flag again before it sends anything.
+            val app = Applic.app
+            if (app != null && DexcomShareSettings.isEnabled(app)) {
+                DexcomShareUploader.onHistoryStored(
+                    serial,
+                    dexcomRows(backfillRows, XdripBackfill.displayedRows(serial, backfillRows)),
+                )
+            }
+            if (app != null && LumiflexCloudSettings.isEnabled(app)) {
+                LumiflexCloudUploader.onHistoryStored(
+                    serial,
+                    lumiflexRows(serial, backfillRows, XdripBackfill.displayedRows(serial, backfillRows)),
+                )
+            }
+        }
     }
-    
+
+    /** The rows Dexcom Share should hear about, each with its trend ([DexcomShareBackfillTrend]). */
+    private fun dexcomRows(
+        rows: List<XdripBackfill.Row>,
+        displayed: List<XdripBackfill.DisplayedRow>,
+    ): List<DexcomShareUploader.Row> {
+        val rateByTime = rows.associate { it.timeMs to it.rate }
+        return DexcomShareBackfillTrend.rows(
+            displayed.map { DexcomShareBackfillTrend.Source(it.timeMs, it.mgdl, rateByTime[it.timeMs]) },
+        )
+    }
+
+    /** The rows the Lumiflex cloud should hear about. */
+    private fun lumiflexRows(
+        serial: String,
+        rows: List<XdripBackfill.Row>,
+        displayed: List<XdripBackfill.DisplayedRow>,
+    ): List<LumiflexCloudUploader.Row> {
+        val rateByTime = rows.associate { it.timeMs to it.rate }
+        return displayed.map { r ->
+            LumiflexCloudUploader.Row(serial, r.timeMs, r.mgdl, (rateByTime[r.timeMs] ?: 0.0).toInt())
+        }
+    }
+
     /**
      * Store multiple readings at once (used for backfill).
      * Readings must already have sensorSerial set.
@@ -528,8 +790,35 @@ class HistoryRepository(context: Context = Applic.app) {
                     Log.d(TAG, "Skipped ${readings.size} tombstoned readings")
                     return@withContext
                 }
-                dao.insertAll(filteredReadings)
+                filteredReadings.maxByOrNull { it.timestamp }?.let { newest ->
+                    reportIfFutureTimestamp(newest.sensorSerial, newest.timestamp, writer = "storeReadings")
+                }
+                // With their stored provenance: the backfill tells live rows from late ones by it.
+                val storedReadings = database.withTransaction {
+                    val existingByKey = HashMap<Pair<String, Long>, HistoryReading>()
+                    filteredReadings.groupBy(HistoryReading::sensorSerial).forEach { (serial, rows) ->
+                        rows.map(HistoryReading::timestamp).distinct().chunked(DELETED_TIMESTAMP_QUERY_CHUNK)
+                            .forEach { timestamps ->
+                                dao.getSensorReadingsAtTimestamps(serial, timestamps).forEach { existing ->
+                                    existingByKey[serial to existing.timestamp] = existing
+                                }
+                            }
+                    }
+                    val readingsWithStableProvenance = filteredReadings.map { incoming ->
+                        val existing = existingByKey[incoming.sensorSerial to incoming.timestamp]
+                        incoming.copy(
+                            source = HistorySourceProvenance.stableSource(existing?.source, incoming.source),
+                            firstStoredAt = HistorySourceProvenance.stableFirstStoredAt(
+                                existing?.firstStoredAt,
+                                incoming.firstStoredAt,
+                            ),
+                        )
+                    }
+                    dao.insertAll(readingsWithStableProvenance)
+                    readingsWithStableProvenance
+                }
                 BatteryTrace.bump("room.history.insert_batch", logEvery = 20L, detail = "size=${filteredReadings.size}")
+                forwardBackfillToExchanges(storedReadings)
                 // Only log small batches (likely genuine new data, not re-syncs)
                 if (filteredReadings.size <= 10) {
                     Log.d(TAG, "Stored ${filteredReadings.size} readings")
@@ -549,42 +838,203 @@ class HistoryRepository(context: Context = Applic.app) {
         sensorSerial: String,
         readings: List<HistoryReading>,
         bucketDurationMs: Long,
-    ): Boolean {
-        if (sensorSerial.isBlank() || readings.isEmpty()) return false
+        invalidateAutoDisplayRecords: Boolean = false,
+        invalidateRawDisplayRecords: Boolean = false,
+    ): Boolean = replaceSensorBuckets(
+        sensorSerial, readings, bucketDurationMs,
+        invalidateAutoDisplayRecords = invalidateAutoDisplayRecords,
+        invalidateRawDisplayRecords = invalidateRawDisplayRecords,
+    ) == BucketReplaceOutcome.STORED
+
+    enum class BucketReplaceOutcome { STORED, NOTHING_TO_STORE, FAILED }
+
+    /**
+     * [storeReadingsReplacingSensorBuckets], telling a failed write apart from an empty or tombstoned batch.
+     *
+     * For a Libre 1/2 ([historyTimestamps] non-empty) the same transaction voids
+     * records drawn from history rows the batch takes off the Stream lane, so a
+     * crash in between cannot destroy the rows they are judged against. Those
+     * rows are the ones replaced, or [deletedRowsByMinute] when a full resync
+     * already deleted them.
+     */
+    suspend fun replaceSensorBuckets(
+        sensorSerial: String,
+        readings: List<HistoryReading>,
+        bucketDurationMs: Long,
+        historyTimestamps: Set<Long> = emptySet(),
+        deletedRowsByMinute: Map<Long, HistoryReading>? = null,
+        invalidateAutoDisplayRecords: Boolean = false,
+        invalidateRawDisplayRecords: Boolean = false,
+    ): BucketReplaceOutcome {
+        if (sensorSerial.isBlank() || readings.isEmpty()) return BucketReplaceOutcome.NOTHING_TO_STORE
 
         return withContext(Dispatchers.IO) {
             try {
                 val filteredReadings = filterDeletedReadings(readings)
                 if (filteredReadings.isEmpty()) {
                     Log.d(TAG, "Skipped bucket replace for $sensorSerial — all readings were tombstoned")
-                    return@withContext false
+                    return@withContext BucketReplaceOutcome.NOTHING_TO_STORE
                 }
                 val collapsedReadings = HistoryBucketReplacement.collapseReadings(
                     readings = filteredReadings,
                     bucketDurationMs = bucketDurationMs,
                 )
-                if (collapsedReadings.isEmpty()) return@withContext false
+                if (collapsedReadings.isEmpty()) return@withContext BucketReplaceOutcome.NOTHING_TO_STORE
+                collapsedReadings.maxByOrNull { it.timestamp }?.let { newest ->
+                    reportIfFutureTimestamp(
+                        newest.sensorSerial,
+                        newest.timestamp,
+                        writer = "storeReadingsReplacingSensorBuckets"
+                    )
+                }
                 val plan = HistoryBucketReplacement.planForCollapsedReadings(
                     collapsedReadings = collapsedReadings,
                     bucketDurationMs = bucketDurationMs,
-                ) ?: return@withContext false
-                database.withTransaction {
+                ) ?: return@withContext BucketReplaceOutcome.NOTHING_TO_STORE
+                val storedReadings = database.withTransaction {
+                    val existingProvenance = HashMap<Long, HistoryReading>()
+                    for (range in plan.bucketRanges) {
+                        val startTimeInclusive = range.firstBucketId * bucketDurationMs
+                        val endTimeExclusive = (range.lastBucketId + 1L) * bucketDurationMs
+                        dao.getSensorReadingsInTimeRange(
+                            sensorSerial = sensorSerial,
+                            startTimeInclusive = startTimeInclusive,
+                            endTimeExclusive = endTimeExclusive,
+                        ).forEach { existing -> existingProvenance[existing.timestamp] = existing }
+                    }
+                    val readingsWithStableSources = collapsedReadings.map { incoming ->
+                        val existing = existingProvenance[incoming.timestamp]
+                        incoming.copy(
+                            source = HistorySourceProvenance.stableSource(
+                                existing?.source,
+                                incoming.source,
+                            ),
+                            firstStoredAt = HistorySourceProvenance.stableFirstStoredAt(
+                                existing?.firstStoredAt,
+                                incoming.firstStoredAt,
+                            ),
+                        )
+                    }
+                    // The record may be smoothed or calibrated, so comparing it
+                    // with a sensor value cannot establish that history changed.
+                    // Compare the actual source rows, under the same transaction
+                    // as the replacement and invalidation. Even a real source
+                    // change cannot remove a locked presentation while "Keep
+                    // displayed values" is on: the new source belongs in the
+                    // preview. Only still-settling records may be released then.
+                    if (invalidateAutoDisplayRecords || invalidateRawDisplayRecords) {
+                        val records = displayDao.getBetween(
+                            ReadingDisplay.minuteOf(collapsedReadings.first().timestamp),
+                            ReadingDisplay.minuteOf(collapsedReadings.last().timestamp),
+                        )
+                        val minutes = RecordedDisplayVoiding.changedMinutes(
+                            records, sensorSerial, existingProvenance.values.toList(), readingsWithStableSources,
+                            invalidateAutoDisplayRecords, invalidateRawDisplayRecords,
+                        )
+                        val sealHorizon = if (runCatching {
+                                CalibrationManager.shouldFreezeDisplayedValues()
+                            }.getOrDefault(true)) {
+                            System.currentTimeMillis() - ReadingDisplay.sealGraceMs()
+                        } else null
+                        if (minutes.isNotEmpty()) {
+                            var released = 0
+                            minutes.chunked(500).forEach { released += displayDao.deleteAtMinutes(it, sealHorizon) }
+                            tk.glucodata.Log.i(
+                                TAG,
+                                "source changed under ${minutes.size} recorded minutes for $sensorSerial: " +
+                                    "released $released, kept ${minutes.size - released} locked"
+                            )
+                        }
+                    }
                     deleteSensorRowsInBucketRanges(
                         sensorSerial = sensorSerial,
                         bucketDurationMs = bucketDurationMs,
                         bucketRanges = plan.bucketRanges
                     )
-                    dao.insertAll(collapsedReadings)
+                    dao.insertAll(readingsWithStableSources)
+                    if (historyTimestamps.isNotEmpty()) {
+                        val previousByMinute = deletedRowsByMinute
+                            ?: existingProvenance.values.associateBy { ReadingDisplay.minuteOf(it.timestamp) }
+                        voidRecordsOfDisplacedSensorHistory(
+                            sensorSerial, readingsWithStableSources, previousByMinute, historyTimestamps,
+                        )
+                    }
+                    readingsWithStableSources
                 }
                 BatteryTrace.bump(
                     "room.history.replace_bucket_batch",
                     logEvery = 20L,
                     detail = "serial=$sensorSerial size=${collapsedReadings.size} bucket=${bucketDurationMs}"
                 )
-                true
+                forwardBackfillToExchanges(storedReadings)
+                BucketReplaceOutcome.STORED
             } catch (e: Exception) {
                 Log.e(TAG, "Error replacing bucket history batch for $sensorSerial", e)
-                false
+                BucketReplaceOutcome.FAILED
+            }
+        }
+    }
+
+    /** Every stored row of [roomSerial] from [fromMs] on, per minute. */
+    suspend fun storedReadingsByMinuteForSensor(roomSerial: String, fromMs: Long = 0L): Map<Long, HistoryReading> =
+        withContext(Dispatchers.IO) {
+            HashMap<Long, HistoryReading>().also { rows ->
+                dao.getSensorReadingsInTimeRange(roomSerial, fromMs, Long.MAX_VALUE).forEach { row ->
+                    rows[ReadingDisplay.minuteOf(row.timestamp)] = row
+                }
+            }
+        }
+
+    /**
+     * Drops Auto records drawn from a Libre history row that a re-sync has taken
+     * off the Auto line; see [RecordedDisplayVoiding.displacedHistoryMinutes].
+     * Runs inside [replaceSensorBuckets]' transaction: a failure rolls the
+     * replace back with it.
+     */
+    private suspend fun voidRecordsOfDisplacedSensorHistory(
+        roomSerial: String,
+        rewritten: List<HistoryReading>,
+        previousByMinute: Map<Long, HistoryReading>,
+        historyTimestamps: Set<Long>,
+    ) {
+        if (rewritten.isEmpty() || previousByMinute.isEmpty()) return
+        val start = ReadingDisplay.minuteOf(rewritten.minOf { it.timestamp })
+        val end = ReadingDisplay.minuteOf(rewritten.maxOf { it.timestamp })
+        val minutes = RecordedDisplayVoiding.displacedHistoryMinutes(
+            displayDao.getBetween(start, end), roomSerial, rewritten, previousByMinute, historyTimestamps,
+        )
+        if (minutes.isEmpty()) return
+        var deleted = 0
+        // This is the Libre lane migration's removal of an invalid source,
+        // rather than a recalibration/replay of a retained sensor lane.
+        minutes.chunked(500).forEach { chunk -> deleted += displayDao.deleteAtMinutes(chunk, sealHorizon = null) }
+        tk.glucodata.Log.i(TAG, "voided $deleted recorded minutes for $roomSerial: history left the Stream lane")
+    }
+
+    /**
+     * Deletes Libre history rows the export left behind, and the values
+     * recorded from them; see [LibreHistorySyncWindow.rowsLeftBehind]. Null
+     * when the database failed, so the caller can retry.
+     */
+    suspend fun removeSensorHistoryLeftBehind(roomSerial: String, rows: List<HistoryReading>): Int? {
+        if (rows.isEmpty()) return 0
+        return withContext(Dispatchers.IO) {
+            try {
+                val minutes = rows.mapTo(HashSet()) { ReadingDisplay.minuteOf(it.timestamp) }
+                val recorded = displayDao.getBetween(minutes.minOf { it }, minutes.maxOf { it })
+                    .filter { it.timestamp in minutes && tk.glucodata.SensorIdentity.matches(it.sensorSerial, roomSerial) }
+                    .map { it.timestamp }
+                database.withTransaction {
+                    rows.forEach { dao.deleteReadingsAtTimestamp(listOf(roomSerial), it.timestamp) }
+                    recorded.chunked(500).forEach { displayDao.deleteAtMinutes(it, sealHorizon = null) }
+                }
+                tk.glucodata.Log.i(TAG, "removed ${rows.size} history rows left off the Stream lane for $roomSerial")
+                rows.size
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed removing history rows left behind for $roomSerial", e)
+                null
             }
         }
     }
@@ -713,9 +1163,14 @@ class HistoryRepository(context: Context = Applic.app) {
         if (serials.isEmpty()) {
             return kotlinx.coroutines.flow.flowOf(emptyList())
         }
-        return dao.getHistoryFlowForSensors(serials, startTime).map { readings ->
-            mapReadings(mergeQueryReadings(readings, serial))
-        }.flowOn(Dispatchers.IO)
+        return withSealedDisplay(
+            serials,
+            startTime,
+            withUncertainty(dao.getHistoryFlowForSensors(serials, startTime), serials, startTime) {
+                readings, uncertainty ->
+                mapReadings(mergeQueryReadings(readings, serial), uncertainty)
+            }
+        )
     }
 
     /**
@@ -731,9 +1186,98 @@ class HistoryRepository(context: Context = Applic.app) {
         if (serials.isEmpty()) {
             return kotlinx.coroutines.flow.flowOf(emptyList())
         }
-        return dao.getHistoryFlowForSensors(serials, startTime).map { readings ->
-            mapReadings(mergeQueryReadings(readings, serial))
+        return withSealedDisplay(
+            serials,
+            startTime,
+            withUncertainty(dao.getHistoryFlowForSensors(serials, startTime), serials, startTime) {
+                readings, uncertainty ->
+                mapReadings(mergeQueryReadings(readings, serial), uncertainty)
+            }
+        )
+    }
+
+    /**
+     * Joins a readings flow with the credible intervals recorded for the same
+     * sensors, for the paths that actually draw a chart.
+     *
+     * This exists as one helper rather than an argument threaded through each
+     * query because the last two attempts to attach uncertainty each wired up a
+     * single method and missed the one the dashboard actually calls — the
+     * feature then looks completely absent with nothing failing anywhere.
+     * Anything that renders glucose should go through here; the stats and
+     * export paths deliberately do not, and say so at their call site.
+     */
+    private fun withUncertainty(
+        @Suppress("UNUSED_PARAMETER") readings: kotlinx.coroutines.flow.Flow<List<HistoryReading>>,
+        serials: List<String>,
+        startTime: Long,
+        map: (List<HistoryReading>, Map<Long, ReadingUncertainty>) -> List<GlucosePoint>
+    ): kotlinx.coroutines.flow.Flow<List<GlucosePoint>> =
+        uncertaintyDao.getReadingsWithUncertaintyFlow(serials, startTime)
+            .map { joined -> map(joined.map { it.toReading() }, joined.indexedUncertainty()) }
+            .flowOn(Dispatchers.IO)
+
+    /**
+     * The same idea as [withUncertainty], for the recorded display value: one
+     * helper, so a display path cannot be wired up and quietly left out.
+     *
+     * A point that carries a sealed value shows it. That is the whole guarantee
+     * — see [ReadingDisplay] — and it has to hold on every query that renders
+     * glucose, not just the one that was in front of whoever added the feature.
+     */
+    private fun withSealedDisplay(
+        serials: List<String>,
+        startTime: Long,
+        points: kotlinx.coroutines.flow.Flow<List<GlucosePoint>>
+    ): kotlinx.coroutines.flow.Flow<List<GlucosePoint>> =
+        kotlinx.coroutines.flow.combine(
+            points,
+            displayDao.getFlow(startTime)
+        ) { mapped, display ->
+            if (display.isEmpty() ||
+                !runCatching { CalibrationManager.shouldFreezeDisplayedValues() }.getOrDefault(false)
+            ) {
+                mapped
+            } else {
+                val nowMs = System.currentTimeMillis()
+                val graceMs = ReadingDisplay.sealGraceMs()
+                val indexed = display.indexedDisplay()
+                mapped.map { point ->
+                    val sealed = indexed[displayKey(point.timestamp)]
+                        ?.takeIf { it.isUsable && it.isSealedAt(nowMs, graceMs) }
+                        ?.takeIf { SensorIdentity.matches(point.sensorSerial, it.sensorSerial) }
+                        ?: return@map point
+                    point.copy(sealedDisplayValue = sealed.displayMgdl, sealedDisplayViewMode = sealed.viewMode)
+                }
+            }
         }.flowOn(Dispatchers.IO)
+
+    private fun HistoryReadingWithUncertainty.toReading(): HistoryReading = HistoryReading(
+        id = id,
+        timestamp = timestamp,
+        sensorSerial = sensorSerial,
+        value = value,
+        rawValue = rawValue,
+        rate = rate,
+    )
+
+    private fun List<HistoryReadingWithUncertainty>.indexedUncertainty(): Map<Long, ReadingUncertainty> {
+        val rows = HashMap<Long, ReadingUncertainty>()
+        forEach { joined ->
+            val lower = joined.lowerMgdl ?: return@forEach
+            val upper = joined.upperMgdl ?: return@forEach
+            val row = ReadingUncertainty(
+                sensorSerial = joined.sensorSerial,
+                timestamp = joined.timestamp,
+                lowerMgdl = lower,
+                upperMgdl = upper,
+                intervalMass = joined.intervalMass ?: tk.glucodata.GlucoseUncertainty.DEFAULT_INTERVAL_MASS,
+                confidence = joined.confidence,
+                artifactProbability = joined.artifactProbability,
+            )
+            if (row.isUsable) rows[uncertaintyKey(row)] = row
+        }
+        return rows
     }
 
     /**
@@ -751,9 +1295,14 @@ class HistoryRepository(context: Context = Applic.app) {
         if (serials.isEmpty()) {
             return kotlinx.coroutines.flow.flowOf(emptyList())
         }
-        return dao.getHistoryFlowForSensors(serials, startTime).map { readings ->
-            mapReadings(readings)
-        }.flowOn(Dispatchers.IO)
+        return withSealedDisplay(
+            serials,
+            startTime,
+            withUncertainty(dao.getHistoryFlowForSensors(serials, startTime), serials, startTime) {
+                readings, uncertainty ->
+                mapReadings(readings, uncertainty)
+            }
+        )
     }
 
     /**
@@ -777,7 +1326,8 @@ class HistoryRepository(context: Context = Applic.app) {
                     timestamp = reading.timestamp,
                     rawValue = reading.rawValue,
                     rate = reading.rate,
-                    sensorSerial = reading.sensorSerial
+                    sensorSerial = reading.sensorSerial,
+                    source = reading.source,
                 )
             }
         }.flowOn(Dispatchers.IO)
@@ -793,8 +1343,21 @@ class HistoryRepository(context: Context = Applic.app) {
         preferredSerial: String?,
         startTime: Long
     ): kotlinx.coroutines.flow.Flow<List<GlucosePoint>> {
-        return dao.getHistoryFlow(startTime).map { readings ->
-            mergeQueryReadings(readings, preferredSerial).map(::mapReadingForStats)
+        // Stats deliberately skip the uncertainty join (they consume the value
+        // only), but not the display record: a statistic computed over numbers
+        // the user was never shown would disagree with the chart it summarises.
+        return kotlinx.coroutines.flow.combine(
+            dao.getHistoryFlow(startTime),
+            displayDao.getFlow(startTime),
+        ) { readings, display ->
+            val indexed = display.indexedDisplay()
+            val freezeEnabled = indexed.isNotEmpty() &&
+                runCatching { CalibrationManager.shouldFreezeDisplayedValues() }.getOrDefault(false)
+            val nowMs = System.currentTimeMillis()
+            val graceMs = ReadingDisplay.sealGraceMs()
+            mergeQueryReadings(readings, preferredSerial).map { reading ->
+                mapReadingForStats(reading, indexed, freezeEnabled, nowMs, graceMs)
+            }
         }.flowOn(Dispatchers.IO)
     }
 
@@ -814,7 +1377,8 @@ class HistoryRepository(context: Context = Applic.app) {
                     timestamp = it.timestamp,
                     rawValue = it.rawValue,
                     rate = it.rate,
-                    sensorSerial = it.sensorSerial
+                    sensorSerial = it.sensorSerial,
+                    source = it.source,
                 )
             }
         }.flowOn(Dispatchers.IO)
@@ -823,13 +1387,18 @@ class HistoryRepository(context: Context = Applic.app) {
     /**
      * Get history for a specific sensor (suspend, Raw mg/dL).
      */
-    suspend fun getHistoryForSensor(serial: String, startTime: Long): List<GlucosePoint> {
+    suspend fun getHistoryForSensor(serial: String, startTime: Long, endTime: Long = Long.MAX_VALUE): List<GlucosePoint> {
         val serials = resolveQuerySensorSerials(serial)
         if (serials.isEmpty()) return emptyList()
         return withContext(Dispatchers.IO) {
             try {
-                val readings = dao.getReadingsSinceForSensors(serials, startTime)
-                mapReadings(mergeQueryReadings(readings, serial))
+                val readings = dao.getReadingsBetweenForSensors(serials, startTime, endTime)
+                mapReadings(
+                    mergeQueryReadings(readings, serial),
+                    runCatching { uncertaintyDao.getBetween((startTime / 60_000L) * 60_000L, endTime)
+                        .filter { it.sensorSerial in serials }.indexed() }.getOrDefault(emptyMap()),
+                    displayRecordsFor(startTime, endTime)
+                )
             } catch (e: Exception) {
                 Log.e(TAG, "Error getting history for sensor $serial", e)
                 emptyList()
@@ -843,7 +1412,11 @@ class HistoryRepository(context: Context = Applic.app) {
         return withContext(Dispatchers.IO) {
             try {
                 val readings = dao.getReadingsSinceForSensors(serials, startTime)
-                mapReadings(mergeQueryReadings(readings, serial))
+                mapReadings(
+                    mergeQueryReadings(readings, serial),
+                    uncertaintyFor(serials, startTime),
+                    displayRecordsFor(startTime)
+                )
             } catch (e: Exception) {
                 Log.e(TAG, "Error getting display history for sensor $serial", e)
                 emptyList()
@@ -855,7 +1428,12 @@ class HistoryRepository(context: Context = Applic.app) {
         return withContext(Dispatchers.IO) {
             try {
                 val readings = dao.getReadingsSince(startTime)
-                mergeQueryReadings(readings, preferredSerial).map(::mapReadingForStats)
+                val display = displayRecordsFor(startTime)
+                val nowMs = System.currentTimeMillis()
+                val graceMs = ReadingDisplay.sealGraceMs()
+                mergeQueryReadings(readings, preferredSerial).map { reading ->
+                    mapReadingForStats(reading, display, display.isNotEmpty(), nowMs, graceMs)
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Error getting stats display history", e)
                 emptyList()
@@ -905,6 +1483,31 @@ class HistoryRepository(context: Context = Applic.app) {
                 dao.getLatestReadingForSensors(serials)?.timestamp ?: 0L
             } catch (e: Exception) {
                 Log.e(TAG, "Error getting latest timestamp for sensor $serial", e)
+                0L
+            }
+        }
+    }
+
+    /**
+     * Where a sync from the sensor's own store resumes: the newest stored reading. When the
+     * sensor has none stored, the newest tombstoned one: after "Clear history" every row is
+     * tombstoned and nothing is stored, and without that each sync would start from zero and
+     * re-read the whole sensor history just to drop it again until a new reading arrived.
+     *
+     * Tombstones count only then. They also arrive from a Clone peer, possibly newer than
+     * anything stored here, and letting one of those move the tail would skip native readings
+     * this phone is still missing.
+     */
+    suspend fun getSyncTailForSensor(serial: String): Long {
+        val serials = resolveQuerySensorSerials(serial)
+        if (serials.isEmpty()) return 0L
+        return withContext(Dispatchers.IO) {
+            try {
+                dao.getLatestReadingForSensors(serials)?.timestamp
+                    ?: dao.getLatestDeletedTimestampForSensors(serials)
+                    ?: 0L
+            } catch (e: Exception) {
+                Log.e(TAG, "Error getting sync tail for sensor $serial", e)
                 0L
             }
         }
@@ -971,7 +1574,8 @@ class HistoryRepository(context: Context = Applic.app) {
                     timestamp = it.timestamp,
                     rawValue = it.rawValue,
                     rate = it.rate,
-                    sensorSerial = it.sensorSerial
+                    sensorSerial = it.sensorSerial,
+                    source = it.source,
                 )
             }
         }.flowOn(Dispatchers.IO)
@@ -1017,7 +1621,13 @@ class HistoryRepository(context: Context = Applic.app) {
         return withContext(Dispatchers.IO) {
             try {
                 val readings = dao.getReadingsSince(startTime)
-                mapDisplayReadings(readings, preferredSerial)
+                val uncertainty = runCatching {
+                    uncertaintyDao.getForSensors(
+                        readings.map { it.sensorSerial }.distinct(),
+                        startTime,
+                    )
+                }.getOrDefault(emptyList())
+                mapDisplayReadings(readings, preferredSerial, uncertainty.indexed())
             } catch (e: Exception) {
                 Log.e(TAG, "Error getting display history", e)
                 emptyList()
@@ -1027,15 +1637,156 @@ class HistoryRepository(context: Context = Applic.app) {
 
     /**
      * Reactive display-history flow using the same merged multi-sensor timeline
-     * as the dashboard and chart.
+     * as the dashboard and chart, unbounded. The chart no longer reads this —
+     * see [observeMergedWindow] — but the stats and export paths still do.
      */
     fun getDisplayHistoryFlow(
         preferredSerial: String?,
         startTime: Long = 0L
     ): kotlinx.coroutines.flow.Flow<List<GlucosePoint>> {
-        return dao.getHistoryFlow(startTime).map { readings ->
-            mapDisplayReadings(readings, preferredSerial)
+        return kotlinx.coroutines.flow.combine(
+            dao.getHistoryFlow(startTime),
+            uncertaintyDao.getFlow(startTime),
+            displayDao.getFlow(startTime),
+        ) { readings, uncertainty, display ->
+            mapDisplayReadings(
+                readings,
+                preferredSerial,
+                uncertainty.indexed(),
+                display.indexedDisplay()
+            )
         }.flowOn(Dispatchers.IO)
+    }
+
+    // ── The windowed timeline ──
+    //
+    // The merged display timeline over a window of time, correct at the edges
+    // and identical to the whole merge restricted to that window — see
+    // HistoryDisplayMerge.mergeWindow. The rows are read for the padded window
+    // only; the whole store's coverage comes from the timestamp index. This is
+    // what the chart, the history screen and the journal draw from, so a write
+    // costs the window, not the store.
+
+    private val timestampIndex: HistoryTimestampIndexTracker get() = timestampIndex(dao)
+
+    /** Oldest and newest stored reading and the row count, live. */
+    fun observeTimelineExtents(): kotlinx.coroutines.flow.Flow<TimelineExtents?> =
+        dao.getTableFingerprintFlow()
+            .map { fingerprint ->
+                val earliest = fingerprint.minTimestamp
+                val latest = fingerprint.maxTimestamp
+                if (earliest == null || latest == null) null else TimelineExtents(earliest, latest, fingerprint.rowCount)
+            }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.IO)
+
+    /**
+     * The merged display timeline for [startTime]..[endTime], live.
+     *
+     * Emits a provisional merge of the window's own rows first when the index
+     * has not been built yet — the same answer the dashboard's first paint
+     * always gave — so a large store does not hold the first frame.
+     */
+    fun observeMergedWindow(
+        preferredSerial: String?,
+        startTime: Long,
+        endTime: Long,
+    ): kotlinx.coroutines.flow.Flow<List<GlucosePoint>> {
+        val padded = HistoryDisplayMerge.paddedWindow(startTime, endTime)
+        val paddedStart = padded.first
+        val paddedEnd = padded.last
+        return kotlinx.coroutines.flow.combine(
+            dao.getReadingsBetweenFlow(paddedStart, paddedEnd),
+            uncertaintyDao.getBetweenFlow(paddedStart, paddedEnd),
+            displayDao.getBetweenFlow(paddedStart, paddedEnd),
+        ) { readings, uncertainty, display ->
+            Triple(readings, uncertainty, display)
+        }.transform { (readings, uncertainty, display) ->
+            if (!timestampIndex.isReady) {
+                emit(
+                    mapReadings(
+                        HistoryDisplayMerge.mergeReadings(readings, preferredSerial),
+                        uncertainty.indexed(),
+                        display.indexedDisplay()
+                    ).trimTo(startTime, endTime)
+                )
+            }
+            emit(mergeWindowRows(readings, preferredSerial, uncertainty, display, startTime, endTime))
+        }.flowOn(Dispatchers.IO)
+    }
+
+    /**
+     * One-shot form of [observeMergedWindow].
+     *
+     * @param allowProvisional answer from the window's own rows while the
+     *   index is still to be built, rather than building it first — for a first
+     *   paint, where the wait is what matters and the flow that follows will
+     *   correct the edges.
+     */
+    suspend fun loadMergedWindow(
+        preferredSerial: String?,
+        startTime: Long,
+        endTime: Long,
+        allowProvisional: Boolean = false,
+    ): List<GlucosePoint> =
+        withContext(Dispatchers.IO) {
+            val padded = HistoryDisplayMerge.paddedWindow(startTime, endTime)
+            val readings = dao.getReadingsBetween(padded.first, padded.last)
+            val uncertainty = runCatching { uncertaintyDao.getBetween(padded.first, padded.last) }.getOrDefault(emptyList())
+            val display = runCatching { displayDao.getBetween(padded.first, padded.last) }.getOrDefault(emptyList())
+            if (allowProvisional && !timestampIndex.isReady) {
+                mapReadings(
+                    HistoryDisplayMerge.mergeReadings(readings, preferredSerial),
+                    uncertainty.indexed(),
+                    display.indexedDisplay()
+                ).trimTo(startTime, endTime)
+            } else {
+                mergeWindowRows(readings, preferredSerial, uncertainty, display, startTime, endTime)
+            }
+        }
+
+    private suspend fun mergeWindowRows(
+        readings: List<HistoryReading>,
+        preferredSerial: String?,
+        uncertainty: List<ReadingUncertainty>,
+        display: List<ReadingDisplay>,
+        startTime: Long,
+        endTime: Long,
+    ): List<GlucosePoint> {
+        val merged = timestampIndex.withIndex { coverage ->
+            HistoryDisplayMerge.mergeWindow(readings, preferredSerial, coverage)
+        }
+        return mapReadings(merged, uncertainty.indexed(), display.indexedDisplay()).trimTo(startTime, endTime)
+    }
+
+    /**
+     * The merged readings in [startTime]..[endTime], counted and bounded — what
+     * the history screen's range selector shows and where its chart may pan.
+     * The merge runs on the rows' identities alone, since which of two rows
+     * wins a minute changes neither how many minutes there are nor which is
+     * first or last. Null when the range holds nothing.
+     */
+    suspend fun mergedRangeSummary(preferredSerial: String?, startTime: Long, endTime: Long): TimelineRangeSummary? =
+        withContext(Dispatchers.IO) {
+            val padded = HistoryDisplayMerge.paddedWindow(startTime, endTime)
+            val rows = dao.getIndexRowsBetween(padded.first, padded.last).map {
+                HistoryReading(id = it.id, timestamp = it.timestamp, sensorSerial = it.sensorSerial, value = 1f, rawValue = 1f, rate = null)
+            }
+            val merged = timestampIndex.withIndex { coverage ->
+                HistoryDisplayMerge.mergeWindow(rows, preferredSerial, coverage)
+            }.filter { it.timestamp in startTime..endTime }
+            if (merged.isEmpty()) null else TimelineRangeSummary(merged.size, merged.first().timestamp, merged.last().timestamp)
+        }
+
+    /** Bumped when the timestamp index was rebuilt after a rewrite of the store; per-timestamp caches drop on it. */
+    fun observeTimelineRewrites(): kotlinx.coroutines.flow.Flow<Long> = timestampIndex.rebuilds
+
+    private fun List<GlucosePoint>.trimTo(startTime: Long, endTime: Long): List<GlucosePoint> {
+        if (isEmpty()) return this
+        if (first().timestamp >= startTime && last().timestamp <= endTime) return this
+        val from = indexOfFirst { it.timestamp >= startTime }.let { if (it < 0) size else it }
+        val to = indexOfLast { it.timestamp <= endTime } + 1
+        return if (from >= to) emptyList() else subList(from, to).toList()
     }
 
     
@@ -1068,35 +1819,158 @@ class HistoryRepository(context: Context = Applic.app) {
         }
     }
 
-    private fun mapReadings(readings: List<HistoryReading>): List<GlucosePoint> {
+    /**
+     * @param uncertainty credible intervals keyed by [uncertaintyKey]. Callers
+     *   that render a chart must pass these — see [withUncertainty]. Stats,
+     *   export and notification paths pass nothing on purpose: they consume the
+     *   value only, and joining a second table for them would be wasted work.
+     */
+    private fun mapReadings(
+        readings: List<HistoryReading>,
+        uncertainty: Map<Long, ReadingUncertainty> = emptyMap(),
+        display: Map<Long, ReadingDisplay> = emptyMap()
+    ): List<GlucosePoint> {
+        val nowMs = System.currentTimeMillis()
+        val freezeEnabled = display.isNotEmpty() &&
+            runCatching { CalibrationManager.shouldFreezeDisplayedValues() }.getOrDefault(false)
+        val graceMs = if (freezeEnabled) ReadingDisplay.sealGraceMs() else 0L
         return readings.map { reading ->
+            val sealed = if (!freezeEnabled) null else sealedRecordForLine(reading, display, nowMs, graceMs)
             GlucosePoint(
                 value = reading.value,
                 time = formatTime(reading.timestamp),
                 timestamp = reading.timestamp,
                 rawValue = reading.rawValue,
                 rate = reading.rate,
-                sensorSerial = reading.sensorSerial
+                sensorSerial = reading.sensorSerial,
+                source = reading.source,
+                uncertainty = uncertainty[uncertaintyKey(reading)]?.toGlucoseUncertainty(),
+                sealedDisplayValue = sealed?.displayMgdl,
+                sealedDisplayViewMode = sealed?.viewMode,
             )
         }
     }
 
-    private fun mapReadingForStats(reading: HistoryReading): GlucosePoint {
+    /**
+     * Recorded main values since [startTime], indexed by [displayKey].
+     *
+     * Not scoped to a sensor: the record describes the minute the dashboard
+     * drew, whichever sensor won it. Scoping this by serial is what made a
+     * two-sensor store fall back to live derivation for every minute the other
+     * sensor owned.
+     */
+    private suspend fun displayRecordsFor(startTime: Long, endTime: Long = Long.MAX_VALUE): Map<Long, ReadingDisplay> {
+        if (!runCatching { CalibrationManager.shouldFreezeDisplayedValues() }.getOrDefault(false)) {
+            return emptyMap()
+        }
+        return runCatching { displayDao.getBetween(startTime, endTime).indexedDisplay() }
+            .getOrDefault(emptyMap())
+    }
+
+    private fun List<ReadingDisplay>.indexedDisplay(): Map<Long, ReadingDisplay> =
+        if (isEmpty()) emptyMap() else associateBy { displayKey(it.timestamp) }
+
+    /**
+     * Intervals are keyed by sensor and **minute**, not by exact timestamp.
+     *
+     * A reading's millisecond does not survive the native round trip — the
+     * driver writes `sampleMs / 1000` and the sync reads back `sec * 1000` — so
+     * matching on equality silently dropped the interval for every reading
+     * whose time was not already second-aligned, which is most of them. At one
+     * reading a minute the bucket is still unambiguous.
+     *
+     * A reading with no matching row keeps a null uncertainty, which is what
+     * every pre-existing reading has.
+     */
+    private fun uncertaintyKey(timestamp: Long, sensorSerial: String): Long =
+        (timestamp / 60_000L) * 31L + sensorSerial.hashCode()
+
+    private fun uncertaintyKey(reading: HistoryReading): Long =
+        uncertaintyKey(reading.timestamp, reading.sensorSerial)
+
+    private fun uncertaintyKey(row: ReadingUncertainty): Long =
+        uncertaintyKey(row.timestamp, row.sensorSerial)
+
+    private fun List<ReadingUncertainty>.indexed(): Map<Long, ReadingUncertainty> =
+        if (isEmpty()) emptyMap() else associateBy { uncertaintyKey(it) }
+
+    /** Blocking uncertainty lookup for the suspend query paths. */
+    private suspend fun uncertaintyFor(
+        serials: List<String>,
+        startTime: Long
+    ): Map<Long, ReadingUncertainty> =
+        runCatching { uncertaintyDao.getForSensors(serials, startTime).indexed() }
+            .getOrDefault(emptyMap())
+
+    /**
+     * Drops every stored interval for a sensor.
+     *
+     * Called when the algorithm changes away from one that estimates
+     * uncertainty: the stored bands describe values that are about to be
+     * replaced, and leaving them would draw a V2 ribbon around a stock line
+     * until the rebuild happens to overwrite them.
+     */
+    suspend fun clearUncertaintyForSensor(serial: String) {
+        val serials = resolveQuerySensorSerials(serial).ifEmpty { listOf(serial) }
+        runCatching { uncertaintyDao.deleteForSensors(serials) }
+            .onFailure { Log.w(TAG, "clearUncertaintyForSensor failed for $serial", it) }
+    }
+
+    /**
+     * @param freezeEnabled must be the same answer the chart got. This used to
+     *   apply the record unconditionally while [mapReadings] gated it on the
+     *   setting, so turning the freeze off un-froze the line and left the
+     *   statistics summarising numbers that were no longer on screen.
+     */
+    private fun mapReadingForStats(
+        reading: HistoryReading,
+        display: Map<Long, ReadingDisplay> = emptyMap(),
+        freezeEnabled: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
+        graceMs: Long = ReadingDisplay.sealGraceMs(),
+    ): GlucosePoint {
+        // The lane tag travels with the value as provenance. It does not gate
+        // the record: a statistic describes the main value that was shown,
+        // whichever lane showed it — see HistoryChartModelBuilder.recordedMainValue.
+        val sealed = if (!freezeEnabled) {
+            null
+        } else {
+            display[displayKey(reading.timestamp)]
+                ?.takeIf { it.isUsable && it.isSealedAt(nowMs, graceMs) }
+        }
         return GlucosePoint(
             value = reading.value,
             time = "",
             timestamp = reading.timestamp,
             rawValue = reading.rawValue,
             rate = reading.rate,
-            sensorSerial = reading.sensorSerial
+            sensorSerial = reading.sensorSerial,
+            source = reading.source,
+            sealedDisplayValue = sealed?.displayMgdl,
+            sealedDisplayViewMode = sealed?.viewMode,
         )
     }
 
     private fun mapDisplayReadings(
         readings: List<HistoryReading>,
-        preferredSerial: String?
+        preferredSerial: String?,
+        uncertainty: Map<Long, ReadingUncertainty> = emptyMap(),
+        display: Map<Long, ReadingDisplay> = emptyMap()
     ): List<GlucosePoint> {
-        return mapReadings(HistoryDisplayMerge.mergeReadings(readings, preferredSerial))
+        // The merge decides ownership from today's facts, and the recorded
+        // owner is deliberately NOT applied here. Substituting it per minute
+        // shattered the main line: the record is sparse, so the series
+        // alternated sensors at every boundary between a recorded minute and
+        // an unrecorded one, and GlucosePointSegments breaks the line on a
+        // sensor change — holes, fragments, single-minute dots. Freezing who
+        // owns a minute is a rendering problem that has to understand the
+        // record; it cannot be done by rewriting sensor identity underneath a
+        // chart that was not told.
+        return mapReadings(
+            HistoryDisplayMerge.mergeReadings(readings, preferredSerial),
+            uncertainty,
+            display
+        )
     }
 
     private fun mergeQueryReadings(
@@ -1106,8 +1980,7 @@ class HistoryRepository(context: Context = Applic.app) {
         return HistoryDisplayMerge.mergeReadings(readings, preferredSerial)
     }
 
-    private fun formatTime(timestamp: Long): String =
-        requireNotNull(TIME_FORMATTER.get()).format(Date(timestamp))
+    private fun formatTime(timestamp: Long): String = formatMinute(timestamp)
     
     /**
      * Backfill native history for any sensor that the current UI/session needs and
@@ -1192,6 +2065,13 @@ class HistoryRepository(context: Context = Applic.app) {
     private suspend fun backfillSensor(serial: String, requestedStartTimeMs: Long): Boolean {
         try {
             val roomSerial = SensorIdentity.resolveRoomStorageSensorId(serial) ?: serial
+            val readingSource = if (CloneSensorRegistry.isCloneSensor(roomSerial)) {
+                GlucoseReadingSource.forCloneTransport(
+                    CloneSensorRegistry.transportForSensor(roomSerial)
+                )
+            } else {
+                GlucoseReadingSource.SENSOR
+            }
             val startSec = resolveNativeBackfillStartSec(serial, requestedStartTimeMs)
             val rawHistory = loadNativeHistory(serial, startSec)
             if (rawHistory == null) {
@@ -1214,17 +2094,23 @@ class HistoryRepository(context: Context = Applic.app) {
                 val rawValue = valueRawRaw / 10f
 
                 if (value > 0 || rawValue > 0) {
+                    // Never split a minute across chunks: the second would replace
+                    // the first's row of it, and with it a Libre's History value.
+                    if (HistoryBucketReplacement.mayCloseChunk(
+                            readings, timeSec * 1000L, NATIVE_BACKFILL_INSERT_CHUNK, SENSOR_MINUTE_BUCKET_MS,
+                        )
+                    ) {
+                        storedCount += insertBackfillChunk(serial, readings)
+                        readings.clear()
+                    }
                     readings.add(HistoryReading(
                         timestamp = timeSec * 1000L,
                         sensorSerial = roomSerial,
                         value = value,
                         rawValue = rawValue,
-                        rate = 0f  // Rate not available from history
+                        rate = 0f, // Rate not available from history
+                        source = readingSource,
                     ))
-                    if (readings.size >= NATIVE_BACKFILL_INSERT_CHUNK) {
-                        storedCount += insertBackfillChunk(serial, readings)
-                        readings.clear()
-                    }
                 }
             }
 
@@ -1306,35 +2192,138 @@ class HistoryRepository(context: Context = Applic.app) {
         }
     }
 
-    suspend fun deleteReading(timestamp: Long, sensorSerial: String): Int {
-        if (timestamp <= 0L || sensorSerial.isBlank()) return 0
+    /**
+     * Forget a removed sensor's glucose history: readings, uncertainty bands and
+     * the recorded display values, under every id the rows may have been stored
+     * with. Unlike [deleteForSensor] nothing re-syncs afterwards — the sensor is
+     * no longer in [tk.glucodata.Natives.activeSensors], which is what the sync
+     * iterates — so this is the deletion the "Delete glucose history" checkbox
+     * promises. Returns the serials that were cleared.
+     */
+    suspend fun deleteAllHistoryForSensor(serial: String): List<String> {
+        val targets = historyDeletionTargets(
+            serial,
+            resolveQuerySensorSerials(serial),
+            SensorIdentity.resolveNativeHistorySensorNames(serial),
+        )
+        if (targets.isEmpty()) return emptyList()
+        withContext(Dispatchers.IO) {
+            try {
+                database.withTransaction {
+                    targets.forEach { dao.deleteForSensor(it) }
+                    uncertaintyDao.deleteForSensors(targets)
+                    displayDao.deleteForSensors(targets)
+                }
+                Log.i(TAG, "Deleted all Room history for sensor $serial as $targets")
+            } catch (e: Exception) {
+                Log.e(TAG, "Error deleting all history for sensor $serial", e)
+            }
+        }
+        return targets
+    }
+
+    /**
+     * Clears every glucose reading, with the uncertainty bands and recorded display values that
+     * hang off them, and tombstones each row first. A sensor that keeps its own history (every
+     * native one) is read back into Room on the next sync, and so is a driver that re-pulls on
+     * reconnect; the tombstones are what the per-reading delete already uses to refuse that.
+     * Nothing outside the reading tables is touched: the journal, its libraries and the
+     * settings stay.
+     *
+     * Does not ask the UI to refresh; the caller does, once it has cleared whatever else it is
+     * clearing.
+     *
+     * @return how many readings were removed
+     */
+    suspend fun clearAllReadings(): Int = withContext(Dispatchers.IO) {
+        val removed = database.withTransaction {
+            val count = dao.getCount()
+            dao.tombstoneAllReadings(System.currentTimeMillis())
+            displayDao.deleteAll()
+            uncertaintyDao.deleteAll()
+            dao.deleteAllReadings()
+            count
+        }
+        Log.i(TAG, "Cleared $removed readings")
+        removed
+    }
+
+    /** What [deleteReading] removed, for [restoreDeletedReading] to put back exactly. */
+    class DeletedReading internal constructor(
+        val timestamp: Long,
+        internal val rows: List<HistoryReading>,
+        /** Tombstones this delete added; ones already there before it stay on undo. */
+        internal val addedTombstoneSerials: List<String>,
+    ) {
+        val removedCount: Int get() = rows.size
+    }
+
+    suspend fun deleteReading(timestamp: Long, sensorSerial: String): DeletedReading? {
+        if (timestamp <= 0L || sensorSerial.isBlank()) return null
         val serials = resolveQuerySensorSerials(sensorSerial).ifEmpty { listOf(sensorSerial) }
-        if (serials.isEmpty()) return 0
+        if (serials.isEmpty()) return null
 
         return withContext(Dispatchers.IO) {
             try {
-                val deletedAt = System.currentTimeMillis()
-                var removedCount = 0
-                database.withTransaction {
-                    dao.insertDeletedReadings(
-                        serials.map { serial ->
-                            DeletedHistoryReading(
-                                timestamp = timestamp,
-                                sensorSerial = serial,
-                                deletedAt = deletedAt
-                            )
-                        }
-                    )
-                    removedCount = dao.deleteReadingsAtTimestamp(serials, timestamp)
-                }
+                val deleted = deleteReadingRows(serials, timestamp)
                 UiRefreshBus.requestDataRefresh()
-                Log.d(TAG, "Deleted reading at $timestamp for serials=$serials removed=$removedCount")
-                removedCount
+                Log.d(TAG, "Deleted reading at $timestamp for serials=$serials removed=${deleted.removedCount}")
+                deleted
             } catch (e: Exception) {
                 Log.e(TAG, "Error deleting reading at $timestamp for $sensorSerial", e)
-                0
+                null
             }
         }
+    }
+
+    /** Undoes one [deleteReading]: its rows come back and its tombstones go. */
+    suspend fun restoreDeletedReading(deleted: DeletedReading) {
+        withContext(Dispatchers.IO) {
+            try {
+                restoreReadingRows(deleted)
+                UiRefreshBus.requestDataRefresh()
+                Log.d(TAG, "Restored reading at ${deleted.timestamp} rows=${deleted.removedCount}")
+            } catch (e: Exception) {
+                Log.e(TAG, "Error restoring reading at ${deleted.timestamp}", e)
+            }
+        }
+    }
+
+    /** The store half of [deleteReading]: tombstone and remove, remembering what went. */
+    internal suspend fun deleteReadingRows(serials: List<String>, timestamp: Long): DeletedReading =
+        database.withTransaction {
+            val rows = dao.getReadingsAtTimestamp(serials, timestamp)
+            val alreadyTombstoned = dao.getDeletedSerialsAtTimestamp(serials, timestamp).toSet()
+            val deletedAt = System.currentTimeMillis()
+            dao.insertDeletedReadings(
+                serials.map { serial ->
+                    DeletedHistoryReading(
+                        timestamp = timestamp,
+                        sensorSerial = serial,
+                        deletedAt = deletedAt
+                    )
+                }
+            )
+            dao.deleteReadingsAtTimestamp(serials, timestamp)
+            DeletedReading(
+                timestamp = timestamp,
+                rows = rows,
+                addedTombstoneSerials = serials.filterNot { it in alreadyTombstoned },
+            )
+        }
+
+    /** The store half of [restoreDeletedReading]. */
+    internal suspend fun restoreReadingRows(deleted: DeletedReading) {
+        database.withTransaction {
+            if (deleted.addedTombstoneSerials.isNotEmpty()) {
+                dao.deleteTombstonesAtTimestamp(deleted.addedTombstoneSerials, deleted.timestamp)
+            }
+            if (deleted.rows.isNotEmpty()) dao.insertAll(deleted.rows)
+        }
+        // The rows return under their old ids, below the index's max id, so its delta never
+        // sees them; paired with another delete, count and extents can even match its own. Only
+        // a rebuild is sure to have them.
+        timestampIndex.invalidate()
     }
 
     suspend fun deleteReadingsForSensorAfter(sensorSerial: String, timestampExclusive: Long): Int {
@@ -1357,79 +2346,230 @@ class HistoryRepository(context: Context = Applic.app) {
         }
     }
 
-    suspend fun rewriteSensorValuesWithCalibration(
-        sensorSerial: String,
-        isRawMode: Boolean,
-        startTimestamp: Long = 0L
-    ): Int {
-        if (sensorSerial.isBlank()) return 0
-        if (!CalibrationManager.hasActiveCalibration(isRawMode, sensorSerial)) return 0
-        val effectiveStartTimestamp = if (CalibrationManager.shouldLockPastHistory()) {
-            startTimestamp.coerceAtLeast(0L)
-        } else {
-            0L
-        }
 
+
+
+
+    /** One minute of the main line, as it was actually put in front of the user. */
+    data class PresentedMinute(
+        val minuteMs: Long,
+        val displayMgdl: Float,
+        val sensorSerial: String,
+        val viewMode: Int,
+    )
+
+    /**
+     * Records the main value for minutes the user has actually been shown.
+     *
+     * Presentation is the only writer. A background pass over stored readings
+     * cannot produce a record, because the decision it would have to reproduce
+     * is not reproducible: [HistoryDisplayMerge] ranks sensors by how recently
+     * each last read and builds coverage segments out of whatever readings exist
+     * at query time, so one sensor reading again tomorrow, or one late backfill
+     * row landing inside a fifteen-minute gap, changes who owns a minute from
+     * last week. Replaying it later yields a plausible answer with no way to
+     * tell when it is wrong. Capturing the output as it is drawn has nothing to
+     * reproduce.
+     *
+     * Only what was **visible** may be recorded. A minute the chart queried,
+     * prefetched or held off-screen was presented to nobody, and recording it
+     * would be the same backdating a background pass does, triggered by a scroll
+     * instead. Enforcing that is the caller's job — see [PresentedMinuteRecorder].
+     *
+     * A minute older than the grace window freezes on first presentation:
+     * nothing was on screen for it before, so the first time it is shown is the
+     * only honest answer, and it must not move afterwards. A minute still inside
+     * the window is revised, because it is still settling — by a calibration
+     * change or a view-mode switch alike, so it seals as it was last shown.
+     * Which of the two happens is decided by the database rather than here — see
+     * [ReadingDisplayDao.reviseIfUnsealed].
+     *
+     * @param calibrationRevision the revision the presented values were resolved
+     *   under. A write from an older one is refused, inside the transaction, so
+     *   it either lands before [releaseRecordsMadeUnderCalibration] runs or not
+     *   at all: a chart still drawing a calibration that has just gone must not
+     *   put its value back.
+     * @return newly inserted minutes, or null if disabled, stale or the transaction failed.
+     */
+    suspend fun recordPresentedMinutes(
+        entries: List<PresentedMinute>,
+        calibrationRevision: Long? = null,
+    ): Int? {
+        if (entries.isEmpty()) return 0
+        if (!runCatching { CalibrationManager.shouldFreezeDisplayedValues() }.getOrDefault(false)) {
+            return null
+        }
         return withContext(Dispatchers.IO) {
             try {
-                val readings = dao.getReadingsSinceForSensor(sensorSerial, effectiveStartTimestamp)
-                var updated = 0
-                var mirrored = 0
-                readings.forEach { reading ->
-                    val baseValue = if (isRawMode) reading.rawValue else reading.value
-                    if (!baseValue.isFinite() || baseValue <= 0f) return@forEach
-                    val calibrated = CalibrationManager.getCalibratedValue(
-                        value = baseValue,
-                        timestamp = reading.timestamp,
-                        isRawMode = isRawMode,
-                        sensorIdOverride = sensorSerial
-                    )
-                    if (!calibrated.isFinite() || calibrated <= 0f) return@forEach
-                    val currentStored = if (isRawMode) reading.rawValue else reading.value
-                    if (kotlin.math.abs(calibrated - currentStored) < 0.01f) return@forEach
-                    val changed = if (isRawMode) {
-                        dao.updateRawValueAtTime(
-                            sensorSerial = sensorSerial,
-                            timestamp = reading.timestamp,
-                            rawValue = calibrated
-                        )
-                    } else {
-                        dao.updateValueAtTime(
-                            sensorSerial = sensorSerial,
-                            timestamp = reading.timestamp,
-                            value = calibrated
-                        )
-                    }
-                    if (changed > 0) {
-                        updated += changed
-                        val pushed = runCatching {
-                            val tsSec = reading.timestamp / 1000L
-                            if (isRawMode) {
-                                Natives.addRawGlucoseStream(tsSec, calibrated, sensorSerial)
-                            } else {
-                                Natives.addGlucoseStream(tsSec, calibrated, sensorSerial)
-                            }
-                            true
-                        }.getOrDefault(false)
-                        if (pushed) mirrored += changed
-                    }
-                }
-                if (mirrored > 0) {
-                    runCatching { Natives.wakebackup() }
-                }
-                if (updated > 0) {
-                    Log.d(
-                        TAG,
-                        "Rewrote $updated readings with calibrated values for $sensorSerial (start=$effectiveStartTimestamp, mirrored=$mirrored)"
+                val nowMs = System.currentTimeMillis()
+                val sealHorizon = nowMs - ReadingDisplay.sealGraceMs()
+                val fingerprints = HashMap<String, Long>()
+                val rows = entries.mapNotNull { entry ->
+                    if (!entry.displayMgdl.isFinite() || entry.displayMgdl <= 0f) return@mapNotNull null
+                    val serial = entry.sensorSerial.trim().takeIf { it.isNotEmpty() }
+                        ?: return@mapNotNull null
+                    ReadingDisplay(
+                        timestamp = ReadingDisplay.minuteOf(entry.minuteMs),
+                        sensorSerial = serial,
+                        displayMgdl = entry.displayMgdl,
+                        viewMode = entry.viewMode,
+                        calibrationFingerprint = fingerprints.getOrPut(serial) {
+                            runCatching {
+                                CalibrationManager.getIntegratedCalibrationFingerprint(
+                                    serial,
+                                    entry.viewMode == 1 || entry.viewMode == 3
+                                )
+                            }.getOrDefault(0L)
+                        },
+                        recordedAt = nowMs,
                     )
                 }
-                updated
+                if (rows.isEmpty()) return@withContext 0
+
+                val inserted = database.withTransaction {
+                    if (calibrationRevision != null && calibrationRevision != CalibrationManager.revision.value) {
+                        return@withTransaction null
+                    }
+                    var count = 0
+                    rows.chunked(NATIVE_BACKFILL_INSERT_CHUNK).forEach { chunk ->
+                        count += displayDao.sealAll(chunk).count { it >= 0L }
+                    }
+                    rows.filter { it.timestamp > sealHorizon }.forEach { row ->
+                        displayDao.reviseIfUnsealed(
+                            row.timestamp, row.sensorSerial, row.displayMgdl, row.viewMode,
+                            row.calibrationFingerprint, row.recordedAt, sealHorizon,
+                        )
+                    }
+                    count
+                } ?: return@withContext null
+                // No data refresh here. Recording a presentation changes nothing
+                // that is displayed — the value written is the value already on
+                // screen — and requesting one after every newly presented minute
+                // reloaded the whole history each time the chart drew a new
+                // minute, which rebuilt the chart, which presented, which
+                // recorded. That loop is what a 200MB GC per cycle looked like.
+                // Ownership catches up with the record on the next peer emission.
+                // tk.glucodata.Log, not android.util.Log: only the former reaches
+                // the trace ring the exported log is built from. A 20k-line trace
+                // of a run where this had supposedly executed contained nothing
+                // from this class, because nothing here could be seen.
+                tk.glucodata.Log.i(
+                    TAG,
+                    "presented ${entries.size} minutes: recorded $inserted new, " +
+                        "${rows.size - inserted} already held, horizon=$sealHorizon"
+                )
+                inserted
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed rewriting calibrated values for $sensorSerial", e)
-                0
+                tk.glucodata.Log.e(TAG, "Failed recording presented minutes: ${e.message}")
+                Log.e(TAG, "Failed recording presented minutes", e)
+                null
             }
         }
     }
+
+    /**
+     * Takes back what a calibration wrote into the record after the fact, when
+     * that calibration is removed or changed.
+     *
+     * A minute older than the grace window seals on first presentation. If a
+     * calibration added for the past is in force at that moment, the minute
+     * seals with a number that only that calibration ever produced, and removing
+     * the calibration used to leave it there for good: a stretch of the main line
+     * sitting a calibration's offset away from the sensor, with the minutes that
+     * already had a record showing through it. A driver rewrite makes that worse
+     * in a two-sensor store, because it releases one sensor's minutes and leaves
+     * holes along exactly that sensor's ownership.
+     *
+     * Only those minutes are released: from before the moment the calibration
+     * was added, and recorded since. That is its arrival, not the point's own
+     * timestamp: the point can sit anywhere in the past and reaches the minutes
+     * after it. A minute recorded before it arrived never carried it.
+     * A minute lived through while it was in force was shown that way as it
+     * happened, and stays, and so does one recorded while it was switched off,
+     * which was never under it. The lock does not apply, since it protects what was
+     * seen, and this is a value that no longer has any standing. Released minutes
+     * follow the live line until they are next presented.
+     *
+     * @param addedAt when the calibration appeared on this device.
+     * @param pointSwitches when it was switched, as [CalibrationPointSwitches] has them.
+     * @return how many minutes were released.
+     */
+    suspend fun releaseRecordsMadeUnderCalibration(
+        sensorId: String,
+        addedAt: Long,
+        rawLane: Boolean,
+        autoLane: Boolean,
+        pointSwitches: List<Long> = emptyList(),
+    ): Int = withContext(Dispatchers.IO) {
+        val released = database.withTransaction {
+            val minutes = RecordedDisplayVoiding.minutesOfCalibratedLane(
+                displayDao.getWrittenAfterTheFact(addedAt), sensorId, rawLane, autoLane, pointSwitches,
+            )
+            var deleted = 0
+            minutes.chunked(500).forEach { deleted += displayDao.deleteAtMinutes(it, sealHorizon = null) }
+            deleted
+        }
+        tk.glucodata.Log.i(
+            TAG,
+            "calibration of $sensorId added at $addedAt is gone: released $released minutes recorded under it"
+        )
+        released
+    }
+
+    /**
+     * The main-sensor ownership for every minute since [startTime].
+     *
+     * Only sealed records carry an opinion; everywhere else the predicate says
+     * nothing and the live merge stands. See [MainSensorOwnership].
+     */
+    suspend fun mainSensorOwnership(
+        startTime: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ): MainSensorOwnership {
+        if (!runCatching { CalibrationManager.shouldFreezeDisplayedValues() }.getOrDefault(false)) {
+            return MainSensorOwnership.NONE
+        }
+        val recorded = withContext(Dispatchers.IO) {
+            runCatching {
+                displayDao.mainLineOwners(startTime).associate { it.timestamp to it.sensorSerial }
+            }.getOrDefault(emptyMap())
+        }
+        return MainSensorOwnership(recorded, nowMs, ReadingDisplay.sealGraceMs())
+    }
+
+    /**
+     * The recorded value for [reading], if the record is about this reading.
+     *
+     * A record says "sensor X showed V at minute M". V belongs on X's line and
+     * nowhere else. Attached by minute alone it landed on whichever sensor's
+     * reading the merge produced for that minute — so after a swap, the new
+     * main's line snapped to the old main's recorded numbers wherever the
+     * calibrated lane consulted the record, with a cliff where the records
+     * stopped. Statistics are different: they want the main value shown at the
+     * minute whoever showed it, and take the record without this check.
+     */
+    private fun sealedRecordForLine(
+        reading: HistoryReading,
+        display: Map<Long, ReadingDisplay>,
+        nowMs: Long,
+        graceMs: Long,
+    ): ReadingDisplay? {
+        val record = display[displayKey(reading.timestamp)] ?: return null
+        if (!record.isUsable || !record.isSealedAt(nowMs, graceMs)) return null
+        if (!SensorIdentity.matches(reading.sensorSerial, record.sensorSerial)) return null
+        return record
+    }
+
+    /**
+     * The recorded main value's key: the minute, and nothing else.
+     *
+     * It used to mix the sensor in — `(minute * 31) + sensorSerial.hashCode()`
+     * — which made the record per-sensor and therefore unable to say which
+     * sensor the dashboard actually showed. See [ReadingDisplay].
+     */
+    private fun displayKey(timestamp: Long): Long = ReadingDisplay.minuteOf(timestamp)
 
     private fun linkedSetOfSensors(
         activeSensors: Array<String?>?,

@@ -27,25 +27,6 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
  * queries use that same sensor's Room history directly so the dashboard never switches to a
  * broad merged timeline just because older data is visible.
  */
-internal object DashboardHistoryWindowPolicy {
-    /**
-     * The dashboard's default query window is bounded (see
-     * [GlucoseRepository.getDashboardHistoryFlowRaw]) so a cold start never has to load and
-     * convert a sensor's entire lifetime of Room history before painting anything. If that
-     * bounded window is genuinely empty — an expired sensor with only older persisted data,
-     * offline backfill review — fall back to an older tail instead of leaving the dashboard
-     * stuck on the empty state.
-     */
-    fun shouldUseOldTailFallback(
-        recentPoints: List<GlucosePoint>,
-        latestTimestamp: Long,
-        startTime: Long
-    ): Boolean = recentPoints.isEmpty() && latestTimestamp > 0L && latestTimestamp < startTime
-
-    fun fallbackStartTime(latestTimestamp: Long, fallbackWindowMs: Long): Long =
-        (latestTimestamp - fallbackWindowMs).coerceAtLeast(0L)
-}
-
 @OptIn(ExperimentalCoroutinesApi::class)
 class GlucoseRepository {
     
@@ -70,9 +51,10 @@ class GlucoseRepository {
         val current = _currentSerial.value
         val nativeCurrent = SensorIdentity.resolveMainSensor()
             ?.takeIf { it.isNotBlank() }
+        // No fallback to the current value: with no main sensor left, the flows have to fall
+        // back to all stored readings instead of following the removed sensor.
         val resolved = preferredSerial?.takeIf { it.isNotBlank() }
             ?: nativeCurrent
-            ?: current.takeIf { it.isNotBlank() }
             ?: ""
 
         if (resolved != current) {
@@ -161,6 +143,9 @@ class GlucoseRepository {
             BatteryTrace.bump("glucose.native.poll_once", logEvery = 20L)
             // Get the main sensor serial for tagging
             val sensorSerial = Natives.lastsensorname() ?: "unknown"
+            // Native current may be a driver's mirror (Ottai, Sibionics); that driver
+            // writes Room itself, so copying its mirror back would duplicate rows.
+            if (!SensorIdentity.shouldUseNativeHistorySync(sensorSerial)) return
             val canonicalSerial = SensorIdentity.resolveAppSensorId(sensorSerial) ?: sensorSerial
             if (canonicalSerial.isBlank()) return
             
@@ -239,31 +224,57 @@ class GlucoseRepository {
         }
     }
 
+    // ── The windowed timeline ──
+
     /**
-     * Dedicated merged multi-sensor flow for the History browse screen.
+     * The merged cross-sensor timeline over one window of time, in stored
+     * mg/dL, live.
      *
-     * The dashboard chart deliberately narrows to the current sensor (so the
-     * live chart and `shouldRequestHistoryRecovery` see only that sensor's tail
-     * — see commits c812ddb9 and 30e4d11f). The History screen needs the full
-     * cross-sensor timeline so the previous sensor's calibrated readings, CSV
-     * imports, and older device data remain visible after a sensor swap.
+     * The chart used to be handed the whole store on every write, because two
+     * things looked like properties of the whole list: the cross-sensor merge
+     * decides who owns a stretch from every sensor's coverage, and the chart
+     * read "latest" off the end of the list. A bounded query was tried once and
+     * showed a retired sensor's line across the chart and a stale "back to now".
+     * Both are now answered without the list — the coverage by the timestamp
+     * index the merge reads (HistoryDisplayMerge.mergeWindow gives the whole
+     * merge restricted to the window, exactly), and "latest" by
+     * [getTimelineExtentsFlow] — so the chart can be handed what it shows plus a
+     * margin, and a write costs the window, not the store.
      *
-     * Merge prefers the current sensor inside a 5-min overlap window; older
-     * sensor rows only fill genuine gaps.
+     * The native backfill is still requested from the beginning, as before:
+     * which readings Room holds is the sync's business, not the window's.
      */
-    fun getMergedHistoryFlowRaw(startTime: Long = 0L): Flow<List<GlucosePoint>> {
+    fun getMergedWindowFlowRaw(startTime: Long, endTime: Long): Flow<List<GlucosePoint>> {
         return _currentSerial.flatMapLatest { serial ->
             val preferredSerial = resolveDisplayPreferredSerial(serial)
             channelFlow {
                 launch {
-                    historyRepository.ensureBackfilled(preferredSerial, startTime)
+                    historyRepository.ensureBackfilled(preferredSerial, 0L)
                 }
-                historyRepository.getDisplayHistoryFlow(preferredSerial, startTime).collect { points ->
+                historyRepository.observeMergedWindow(preferredSerial, startTime, endTime).collect { points ->
                     send(points)
                 }
             }
         }
     }
+
+    /** One-shot form of [getMergedWindowFlowRaw]; see HistoryRepository.loadMergedWindow for [allowProvisional]. */
+    suspend fun loadMergedWindowRaw(startTime: Long, endTime: Long, allowProvisional: Boolean = false): List<GlucosePoint> {
+        val preferredSerial = resolveDisplayPreferredSerial(_currentSerial.value)
+        return historyRepository.loadMergedWindow(preferredSerial, startTime, endTime, allowProvisional)
+    }
+
+    /** Oldest and newest stored reading across every sensor, live. */
+    fun getTimelineExtentsFlow(): Flow<TimelineExtents?> = historyRepository.observeTimelineExtents()
+
+    /** The merged readings in a range, counted and bounded, for the history screen's range selector. */
+    suspend fun mergedRangeSummary(startTime: Long, endTime: Long): TimelineRangeSummary? {
+        val preferredSerial = resolveDisplayPreferredSerial(_currentSerial.value)
+        return historyRepository.mergedRangeSummary(preferredSerial, startTime, endTime)
+    }
+
+    /** Bumped when the store was rewritten underneath the windows; see HistoryRepository.observeTimelineRewrites. */
+    fun getTimelineRewritesFlow(): Flow<Long> = historyRepository.observeTimelineRewrites()
 
     /**
      * Get ALL history from the Room database for the main sensor.
@@ -318,83 +329,22 @@ class GlucoseRepository {
     }
 
     /**
-     * Get history as a Flow in RAW mg/dL (no conversion).
-     * Uses the current sensor's Room history when available.
-     */
-    fun getHistoryFlowRaw(startTime: Long = 0L): Flow<List<GlucosePoint>> {
-        return _currentSerial.flatMapLatest { serial ->
-            val preferredSerial = resolveDisplayPreferredSerial(serial)
-            channelFlow {
-                launch {
-                    historyRepository.ensureBackfilled(preferredSerial, startTime)
-                }
-                observeDisplayHistory(preferredSerial, startTime).collect { points ->
-                    send(points)
-                }
-            }
-        }
-    }
-
-    /**
-     * Dashboard history follows the selected/current sensor directly. This keeps
-     * the dashboard out of the all-sensor merged timeline while still allowing
-     * date-picker/pan browsing across the full persisted history for that sensor.
+     * The current sensor's own recent rows — never merged, never widened.
      *
-     * [startTime] is a bounded recent window (see
-     * [tk.glucodata.ui.viewmodel.DashboardViewModel.DASHBOARD_HISTORY_WINDOW_MS]), not 0 —
-     * querying from the epoch every cold start forces Room to load and convert a sensor's
-     * entire lifetime of history before the dashboard can show anything, which is what caused
-     * the multi-second blank-screen regression this window guards against (see history around
-     * commit 0fb5a2d1d, which removed it). If the window is empty but the sensor does have
-     * older persisted data, [fallbackWindowMs] anchors the chart to that older tail instead of
-     * showing a permanently empty state.
+     * The dashboard needs two different lists and used to conflate them. The
+     * chart wants every sensor that covers the window; the history-recovery
+     * check, the hero value, the trend arrow and the Δ readout want *this*
+     * sensor and nothing else. Feeding the merged list to the recovery check
+     * would let a retired sensor's newer-looking tail convince it that the live
+     * sensor is up to date, and no native re-sync would ever be requested.
      */
-    fun getDashboardHistoryFlowRaw(
-        startTime: Long,
-        fallbackWindowMs: Long
-    ): Flow<List<GlucosePoint>> {
+    fun getCurrentSensorTailFlowRaw(startTime: Long): Flow<List<GlucosePoint>> {
         return _currentSerial.flatMapLatest { serial ->
             val preferredSerial = resolveDisplayPreferredSerial(serial)
-            channelFlow {
-                if (preferredSerial == null) {
-                    send(emptyList())
-                    return@channelFlow
-                }
-
-                launch {
-                    historyRepository.ensureBackfilled(preferredSerial, startTime)
-                }
-
-                observeDisplayHistory(preferredSerial, startTime).collectLatest { recentPoints ->
-                    if (recentPoints.isNotEmpty()) {
-                        send(recentPoints)
-                        return@collectLatest
-                    }
-
-                    val latestTimestamp = historyRepository.getLatestTimestampForSensor(preferredSerial)
-                    if (!DashboardHistoryWindowPolicy.shouldUseOldTailFallback(
-                            recentPoints = recentPoints,
-                            latestTimestamp = latestTimestamp,
-                            startTime = startTime
-                        )
-                    ) {
-                        send(recentPoints)
-                        return@collectLatest
-                    }
-
-                    val fallbackStartTime = DashboardHistoryWindowPolicy.fallbackStartTime(
-                        latestTimestamp = latestTimestamp,
-                        fallbackWindowMs = fallbackWindowMs
-                    )
-                    BatteryTrace.bump(
-                        key = "dashboard.history.old_tail",
-                        logEvery = 20L,
-                        detail = "serial=$preferredSerial latest=$latestTimestamp start=$fallbackStartTime"
-                    )
-                    observeDisplayHistory(preferredSerial, fallbackStartTime).collect { fallbackPoints ->
-                        send(fallbackPoints)
-                    }
-                }
+            if (preferredSerial == null) {
+                kotlinx.coroutines.flow.flowOf(emptyList())
+            } else {
+                historyRepository.getHistoryFlowForSensor(preferredSerial, startTime)
             }
         }
     }

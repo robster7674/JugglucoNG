@@ -21,6 +21,9 @@ object OttaiConstants {
 
     val SERVICE_DEVICE_INFO: UUID = UUID.fromString("0000180a-0000-1000-8000-00805f9b34fb")
     val CHAR_SOFTWARE_VERSION: UUID = UUID.fromString("00002a28-0000-1000-8000-00805f9b34fb")
+    val SERVICE_OTA: UUID = UUID.fromString("1d14d6ee-fd63-4fa1-bfa4-8f47b42119f0")
+    val CHAR_OTA_CONTROL: UUID = UUID.fromString("f7bf3564-fb6d-4e53-88a4-5e37e0326063")
+    val CHAR_OTA_DATA: UUID = UUID.fromString("984227f3-34fc-4045-a5d0-2c581f81a153")
     val CHAR_CURRENT_TIME: UUID = UUID.fromString("00002a2b-0000-1000-8000-00805f9b34fb")
     val CHAR_MAX_ACTIVE_TIME: UUID = UUID.fromString("b8fd9848-0ccd-423f-bd34-2419aa7ea004")
     val CHAR_CGM_INFO_NOTIFY: UUID = UUID.fromString("cb627922-4e79-42e3-b107-a10e816f6caa")
@@ -60,14 +63,32 @@ object OttaiConstants {
     const val EP_SMS_CODE = "$PREFIX/user/smsCode"
     const val EP_SMS_LOGIN = "$PREFIX/user/smsLogin"
     const val EP_ACCOUNT_LOGIN = "$PREFIX/user/accountLogin"   // global app: account/email + password (probe-confirmed endpoint)
+    // Ottai Global 1.51.x signs in here (email or username in encryptInfo). The legacy
+    // accountLogin answers 500 NET_SECURITY_SYSTEM_ERROR on seas.ottai.com since ~2026-11-13.
+    const val EP_THIRD_LOGIN_BY_PASSWORD = "$PREFIX/user/login/thirdLoginByPassword"
+    // Ottai Global 1.51 username sign-in (type 3; type 2 is email). thirdLoginByPassword refuses usernames.
+    const val EP_VARIOUS_LOGIN = "$PREFIX/user/login/variousLogin"
     const val EP_LOGOUT = "$PREFIX/user/logout"
     const val EP_GET_USER = "$PREFIX/user/getUser"
     const val EP_VALIDATE_BY_MAC = "$PREFIX/device/validateDeviceByMacV2"
+    const val EP_VALIDATE_BY_MAC_V3 = "$PREFIX/device/validateDeviceByMacV3"
+    const val EP_MAC_OR_SN_INFO = "$PREFIX/device/getDeviceMacOrSnInfo"
+    const val EP_MAC_OR_SN_INFO_V2 = "$PREFIX/device/getDeviceMacOrSnInfo2"
     const val EP_BIND = "$PREFIX/deviceBind/composite/bind"
+    const val EP_BIND_V3 = "$PREFIX/deviceBind/composite/bindV3"
+    // Server side of the CN V3 Active_Auth handshake: the app reads authDev/authFlag off the sensor
+    // over BLE, posts them here, and the server returns authHost/authFlag to write back to the
+    // sensor before bindV3. Exact request/response shape pending a live capture — see
+    // AGENTS/archive/context-dumps/ottai-2026-08-12-cloud-gate-findings.md.
+    const val EP_CGM_AUTH_VERIFY = "$PREFIX/cgmAuth/verify"
     const val EP_UNBIND = "$PREFIX/deviceBind/unBindDevice"
     const val EP_GET_BIND_DEVICE = "$PREFIX/deviceBind/getBindDevice"
     const val EP_DEVICE_LIST = "$PREFIX/deviceBind/list"  // account's bound + past sensors (paged)
     const val EP_DOWNLOAD_GLUCOSE = "$PREFIX/search/downloadGlucose"
+    const val OTA_SECURE_PREFIX = "/cgm/security/app/server"
+    // Relative to OTA_SECURE_PREFIX; these routes require the regional network-security envelope.
+    const val EP_OTA_JUDGE = "/ota/upgradeVersion/judge"
+    const val EP_OTA_REPORT = "/device/ota/upgrade"
 
     /**
      * Default phone-app headers (matches the working bind helper). The four
@@ -83,6 +104,24 @@ object OttaiConstants {
 
     private val MAC_COLON = Regex("^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$", RegexOption.IGNORE_CASE)
     private val MAC_PLAIN = Regex("^[0-9A-F]{12}$", RegexOption.IGNORE_CASE)
+    private val BOX_SERIAL = Regex("^[A-Z0-9]{12}$")
+
+    /** Setup accepts a box serial as lookup input; only the resolved MAC is a sensor identity. */
+    fun isBoxSerial(value: String?): Boolean {
+        val code = value?.trim()?.uppercase(Locale.ROOT).orEmpty()
+        return BOX_SERIAL.matches(code) && !looksLikeMac(code)
+    }
+
+    fun extractSetupCode(value: String?): String? {
+        val raw = value?.trim()?.uppercase(Locale.ROOT).orEmpty()
+        if (looksLikeMac(raw)) return canonicalSensorId(raw)
+        if (isBoxSerial(raw)) return raw
+        // The variable-length GS1 serial (AI 21) ends at FNC1, the next parenthesized
+        // application identifier, or the end of the symbol. Read it before GTIN hex heuristics.
+        Regex("(?:\\(21\\)|\\u001D21|^21)([A-Z0-9]{12})(?=$|\\u001D|\\()")
+            .find(raw)?.groupValues?.get(1)?.let { return it }
+        return extractMacFromQr(raw)
+    }
 
     @JvmStatic
     fun isProvisionalSensorId(name: String?): Boolean =
@@ -187,13 +226,24 @@ object OttaiConstants {
     const val DEFAULT_RETAIN_TIME_MS = 172_800_000L
     const val DEFAULT_ACTIVE_EXPIRE_MS = DEFAULT_RATED_LIFETIME_DAYS * 24L * 3600L * 1000L
 
+    // Cloud and sensor values are durations. Reject epoch timestamps, unit mistakes, and corrupt
+    // preferences before they can turn into a decades-long age/end date in the sensor UI.
+    private const val MIN_ACTIVE_EXPIRE_MS = 10L * 24L * 3600L * 1000L
+    private const val MAX_ACTIVE_EXPIRE_MS = 45L * 24L * 3600L * 1000L
+
     /** Longest managed lifetime requested during explicit activation. */
     const val EXTENDED_LIFETIME_DAYS = 30
     const val EXTENDED_LIFETIME_MS = EXTENDED_LIFETIME_DAYS * 24L * 3600L * 1000L
 
     @JvmStatic
+    fun sanitizeActiveExpireMs(value: Long): Long =
+        value.takeIf { it in MIN_ACTIVE_EXPIRE_MS..MAX_ACTIVE_EXPIRE_MS } ?: 0L
+
+    @JvmStatic
     fun activationMaxActiveCandidatesMs(cloudActiveExpireMs: Long): List<Long> {
-        val cloudMs = cloudActiveExpireMs.takeIf { it > 0L } ?: DEFAULT_ACTIVE_EXPIRE_MS
+        val cloudMs = sanitizeActiveExpireMs(cloudActiveExpireMs)
+            .takeIf { it > 0L }
+            ?: DEFAULT_ACTIVE_EXPIRE_MS
         val candidates = mutableListOf<Long>()
         if (cloudMs > EXTENDED_LIFETIME_MS) candidates += cloudMs
         (EXTENDED_LIFETIME_DAYS downTo 15).forEach { days ->
@@ -205,8 +255,8 @@ object OttaiConstants {
 
     @JvmStatic
     fun expectedLifetimeMs(cloudActiveExpireMs: Long, acceptedMaxActiveMs: Long): Long =
-        acceptedMaxActiveMs.takeIf { it > 0L }
-            ?: cloudActiveExpireMs.takeIf { it > 0L }
+        sanitizeActiveExpireMs(acceptedMaxActiveMs).takeIf { it > 0L }
+            ?: sanitizeActiveExpireMs(cloudActiveExpireMs).takeIf { it > 0L }
             ?: DEFAULT_ACTIVE_EXPIRE_MS
 
     @JvmStatic
@@ -227,6 +277,10 @@ object OttaiConstants {
         commandStatus: Int,
         explicitlyRequested: Boolean,
     ): Boolean = commandStatus < 0 && explicitlyRequested
+
+    /** CN Ottai and Syai sensors need a physical NFC field wake around activation attempts. */
+    fun requiresNfcActivationWake(apiBase: String): Boolean =
+        apiBase == API_BASE || apiBase == API_BASE_SYAI
 
     /**
      * A Chinese sensor can resume advertising under a different Android BLE address
@@ -330,6 +384,7 @@ object OttaiConstants {
     const val PREF_USER_ID = "ottai_user_id"
     const val PREF_ACCOUNT_LOGIN = "ottai_account_login"  // login typed at sign-in (phone/email/username), display only
     const val PREF_API_BASE = "ottai_api_base"  // which backend the signed-in account is on (CN vs global)
+    const val PREF_SESSION_PROFILE = "ottai_session_profile"  // identity which issued the current access token
     const val PREF_KEYA_PREFIX = "ottai_keya_"            // decrypted 6x16 hex (192)
     const val PREF_METHOD_PREFIX = "ottai_method_"        // decrypted method text
     const val PREF_COEFF_PREFIX = "ottai_coeff_"          // decrypted coefficient CSV
@@ -346,7 +401,16 @@ object OttaiConstants {
     const val PREF_PREHEAT_PERIOD_PREFIX = "ottai_preheat_period_"
     const val PREF_RETAIN_TIME_PREFIX = "ottai_retain_time_"      // retainTime ms (destruction value)
     const val PREF_DEVICE_VERSION_PREFIX = "ottai_device_version_"
+    const val PREF_CALIBRATION_K_PREFIX = "ottai_calibration_k_"
+    const val PREF_CALIBRATION_B_PREFIX = "ottai_calibration_b_"
     const val PREF_LAST_DATA_NO_PREFIX = "ottai_last_datano_"
+    // Realtime delivery high-water. Unlike Room's newest timestamp, this records only a sample
+    // that actually claimed the alert/voice/exchange path, so history imports cannot suppress a
+    // later live delivery after the manager is recreated.
+    const val PREF_LAST_PUBLISHED_GLUCOSE_PREFIX = "ottai_last_published_glucose_"
+    // BLE record layout (8 or 9) once a payload big enough to prove it has been seen. Held
+    // per sensor so a short live notify, which cannot tell the two apart, never re-decides it.
+    const val PREF_RECORD_SIZE_PREFIX = "ottai_record_size_"
     // Requested-but-undelivered history windows: "start:endExclusive:attempts" joined by ';'.
     const val PREF_HISTORY_HOLES_PREFIX = "ottai_history_holes_"
     const val PREF_DEVICE_ID_PREFIX = "ottai_device_id_"
@@ -354,4 +418,6 @@ object OttaiConstants {
     // "dataNo,sampleMs,tempC*10;" per accepted reading — feeds the stats temperature card.
     const val PREF_TEMPERATURE_HISTORY_PREFIX = "ottai_temp_history_"
     const val PREF_SELF_DEVICE_ID = "ottai_self_device_id"
+    // CN phone SDK common-header identity. This is separate from the legacy watch/global id.
+    const val PREF_CN_COMMON_DEVICE_ID = "ottai_cn_common_device_id"
 }

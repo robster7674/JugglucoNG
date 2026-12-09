@@ -2,18 +2,36 @@
 
 package tk.glucodata.ui.journal
 
+import tk.glucodata.data.journal.JournalActionOrder
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.material3.TimePickerDefaults
+import tk.glucodata.ui.components.IconButtonTooltip
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +40,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -30,68 +49,77 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Label
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AccessTime
-import androidx.compose.material.icons.filled.Bloodtype
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.DirectionsRun
-import androidx.compose.material.icons.filled.Event
-import androidx.compose.material.icons.filled.Restaurant
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Vaccines
-import androidx.compose.material.icons.filled.Remove
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TimePicker
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.focus.FocusState
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.text.DateFormat
 import java.text.DecimalFormat
 import java.text.DecimalFormatSymbols
@@ -102,24 +130,36 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import tk.glucodata.Applic
 import tk.glucodata.R
+import tk.glucodata.data.journal.JournalAmountAssist
 import tk.glucodata.data.journal.JournalChartMarker
 import tk.glucodata.data.journal.JournalCurvePoint
 import tk.glucodata.data.journal.JournalDoseCalculator
+import tk.glucodata.data.journal.JournalDosePresetPolicy
 import tk.glucodata.data.journal.JournalEntry
 import tk.glucodata.data.journal.JournalEntryInput
 import tk.glucodata.data.journal.JournalEntryType
 import tk.glucodata.data.journal.JournalFood
-import tk.glucodata.data.journal.JournalFoodInput
 import tk.glucodata.data.journal.JournalInsulinPreset
 import tk.glucodata.data.journal.JournalIntensity
 import tk.glucodata.data.prediction.PredictionModelProfile
-import tk.glucodata.data.journal.LegacyJournalFoodDatabase
+import tk.glucodata.data.prediction.StateDoseHint
+import tk.glucodata.data.prediction.StateDoseHintKind
+import tk.glucodata.data.journal.JournalFoodUse
+import tk.glucodata.data.food.FoodCatalog
+import tk.glucodata.data.food.FoodMath
 import tk.glucodata.ui.GlucosePoint
 import tk.glucodata.ui.components.CompactSheetDragHandle
+import tk.glucodata.ui.components.StableModalBottomSheet
+import tk.glucodata.ui.components.animateSheetContentSize
 import tk.glucodata.ui.util.ConnectedButtonGroup
+import tk.glucodata.ui.util.ExpressiveMotion
 import tk.glucodata.ui.util.GlucoseFormatter
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import tk.glucodata.ui.symbols.Symbols
 
 data class JournalEntryDraft(
     val entryId: Long? = null,
@@ -127,6 +167,8 @@ data class JournalEntryDraft(
     val timestamp: Long,
     val title: String = "",
     val amountText: String = "",
+    /** [amountText] came from a suggestion and nobody has touched it since. */
+    val amountSuggested: Boolean = false,
     val glucoseText: String = "",
     val durationText: String = "",
     val note: String = "",
@@ -139,17 +181,8 @@ data class JournalEntryDraft(
     val doseGlucoseMgDl: Float? = null,
     val pairWithDose: Boolean = false,
     val pairedAmountText: String = "",
-    val foodItems: List<JournalDraftFoodItem> = emptyList()
-)
-
-data class JournalDraftFoodItem(
-    val sourceFoodId: Long?,
-    val displayName: String,
-    val carbsGrams: Float,
-    val proteinGrams: Float?,
-    val fatGrams: Float?,
-    val absorptionMinutes: Int,
-    val accentColor: Int
+    val foodItems: List<JournalDraftFoodItem> = emptyList(),
+    val recordFoodUses: Boolean = false
 )
 
 data class JournalDoseProfile(
@@ -181,10 +214,10 @@ fun buildJournalChartMarkers(
     entries: List<JournalEntry>,
     presetsById: Map<Long, JournalInsulinPreset>,
     unit: String,
-    history: List<GlucosePoint> = emptyList(),
     foodsById: Map<Long, JournalFood> = emptyMap()
 ): List<JournalChartMarker> {
     val isMmol = GlucoseFormatter.isMmol(unit)
+    val tempBasalEnds = tk.glucodata.data.journal.tempBasalEndsMillis(entries)
 
     return entries.map { entry ->
         val preset = entry.insulinPresetId?.let(presetsById::get)
@@ -215,7 +248,11 @@ fun buildJournalChartMarkers(
             entryId = entry.id,
             timestamp = entry.timestamp,
             type = entry.type,
-            title = entry.title,
+            title = if (entry.type == JournalEntryType.INSULIN) {
+                preset?.displayName ?: entry.title
+            } else {
+                entry.title
+            },
             accentColor = preset?.accentColor ?: food?.accentColor ?: journalTypeColor(entry.type).toArgb(),
             badgeText = journalMarkerBadge(entry.type),
             detailText = journalMarkerDetail(entry, preset, unit),
@@ -224,21 +261,33 @@ fun buildJournalChartMarkers(
             chartYFraction = chartYFraction,
             durationMinutes = entry.durationMinutes,
             curvePoints = if (entry.type == JournalEntryType.INSULIN && preset != null) {
-                preset.curvePoints
+                val snapshot = tk.glucodata.data.journal.parseJournalCurve(entry.insulinCurveJsonSnapshot)
+                if (snapshot.size >= 2) snapshot else preset.curvePoints
             } else {
                 emptyList()
             },
+            curveEvidence = if (entry.type == JournalEntryType.INSULIN) {
+                entry.insulinCurveEvidence ?: preset?.curveEvidence
+            } else {
+                null
+            },
             activeStartMillis = if (entry.type == JournalEntryType.INSULIN && preset != null) {
                 preset.activeStartAt(entry.timestamp)
+            } else if (entry.type == JournalEntryType.TEMP_BASAL && entry.durationMinutes != null) {
+                entry.timestamp
             } else {
                 null
             },
             activeEndMillis = if (entry.type == JournalEntryType.INSULIN && preset != null) {
-                preset.activeEndAt(entry.timestamp)
+                val snapshot = tk.glucodata.data.journal.parseJournalCurve(entry.insulinCurveJsonSnapshot)
+                val points = if (snapshot.size >= 2) snapshot else preset.curvePoints
+                entry.timestamp + ((points.lastOrNull()?.minute ?: 0).coerceAtLeast(0) * 60_000L)
             } else if (entry.type == JournalEntryType.ACTIVITY && entry.durationMinutes != null) {
                 entry.timestamp + (entry.durationMinutes.coerceAtLeast(1) * 60_000L)
             } else if (entry.type == JournalEntryType.CARBS && entry.durationMinutes != null) {
                 entry.timestamp + (entry.durationMinutes.coerceAtLeast(1) * 60_000L)
+            } else if (entry.type == JournalEntryType.TEMP_BASAL) {
+                tempBasalEnds[entry.id]
             } else {
                 null
             }
@@ -296,8 +345,8 @@ fun JournalQuickDock(
 
         if (visibleEntries.isNotEmpty()) {
             FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 visibleEntries.forEach { entry ->
                     JournalEntryChip(
@@ -319,8 +368,14 @@ fun JournalEntrySheet(
     suggestedGlucoseMgDl: Float? = null,
     suggestedChartAnchorGlucoseMgDl: Float? = null,
     suggestedAmountFraction: Float? = null,
+    /** The dashboard's dose hint, for a sheet opened from it. */
+    suggestedDose: StateDoseHint? = null,
     insulinPresets: List<JournalInsulinPreset>,
     foods: List<JournalFood> = emptyList(),
+    /** Off hides the food search and leaves the plain carbs amount. */
+    foodLibraryEnabled: Boolean = true,
+    /** Whether Open Food Facts search and the barcode scanner are offered. */
+    foodOnlineEnabled: Boolean = true,
     foodMacrosEnabled: Boolean = false,
     doseJournalEntries: List<JournalEntry> = emptyList(),
     doseProfile: JournalDoseProfile? = null,
@@ -329,15 +384,19 @@ fun JournalEntrySheet(
     onDismiss: () -> Unit,
     onSave: (JournalEntryInput) -> Unit,
     onSaveEntries: ((List<JournalEntryInput>) -> Unit)? = null,
-    onSaveFood: ((JournalFoodInput) -> Unit)? = null,
     onDelete: ((Long) -> Unit)? = null,
     sensorSerialProvider: () -> String?
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
     val activeInsulinPresets = remember(insulinPresets) { insulinPresets.filter { !it.isArchived } }
+    val calculationInsulinPresets = remember(activeInsulinPresets) {
+        activeInsulinPresets.filter { it.useForCalculation }
+    }
     val presetsById = remember(insulinPresets) { insulinPresets.associateBy { it.id } }
     val activeFoods = remember(foods) { foods.filter { !it.isArchived } }
+    val foodPicker = rememberFoodPickerState(activeFoods)
+    val foodSuggestions = remember(activeFoods) { FoodCatalog.suggestions(activeFoods) }
     val initialDraft = remember(
         existingEntry?.id,
         initialType,
@@ -370,8 +429,20 @@ fun JournalEntrySheet(
     ) {
         mutableStateOf(initialDraft)
     }
+    var restoredFoodSelection by remember(existingEntry?.id) { mutableStateOf(false) }
+    LaunchedEffect(existingEntry?.id, foods) {
+        if (!restoredFoodSelection && draft.foodId == existingEntry?.foodId && draft.foodItems.isEmpty()) {
+            val saved = foods.firstOrNull { it.id == existingEntry?.foodId }
+            if (saved != null && existingEntry != null) {
+                draft = draft.copy(foodItems = listOf(restoredFoodItem(saved, existingEntry)))
+                restoredFoodSelection = true
+            }
+        }
+    }
     var showDatePicker by remember(existingEntry?.id, initialType, selectedTimestamp) { mutableStateOf(false) }
     var showTimePicker by remember(existingEntry?.id, initialType, selectedTimestamp) { mutableStateOf(false) }
+    var noteFieldFocused by remember(existingEntry?.id) { mutableStateOf(false) }
+    val selectedInsulinPreset = draft.insulinPresetId?.let(presetsById::get)
     val saveInputs = draft.toInputs(unit, sensorSerialProvider(), presetsById, foodMacrosEnabled)
     val canSave = saveInputs.isNotEmpty()
     val calculatorProfile = remember(doseProfile, draft.timestamp) {
@@ -382,13 +453,70 @@ fun JournalEntrySheet(
         }
     }
     val activeInsulinUnits = remember(doseJournalEntries, presetsById, draft.timestamp) {
-        activeInsulinRemainingUnitsAt(
+        JournalDosePresetPolicy.activeInsulinUnitsAt(
             entries = doseJournalEntries,
             presetsById = presetsById,
             atMillis = draft.timestamp
         )
     }
-    LaunchedEffect(existingEntry?.id, draft.type, draft.pairWithDose, activeInsulinPresets) {
+    // The hint is about the moment the sheet opened: a new reading must not change a number
+    // under the person's finger, and a dose dated hours away is not what it was computed for.
+    val openedAtMillis = remember(existingEntry?.id, initialType, selectedTimestamp) { System.currentTimeMillis() }
+    val openingHint = remember(existingEntry?.id, initialType, selectedTimestamp) { suggestedDose }
+        ?.takeIf { abs(draft.timestamp - openedAtMillis) <= JOURNAL_HINT_MAX_AGE_MILLIS }
+    val insulinHabit = remember(doseJournalEntries, draft.insulinPresetId, draft.timestamp) {
+        JournalAmountAssist.insulinHabit(doseJournalEntries, draft.insulinPresetId, draft.timestamp)
+    }
+    val carbHabit = remember(doseJournalEntries, draft.timestamp) {
+        JournalAmountAssist.carbHabit(doseJournalEntries, draft.timestamp)
+    }
+    val usesCalculation = selectedInsulinPreset?.useForCalculation == true
+    val uncoveredMealDose = remember(
+        doseJournalEntries,
+        presetsById,
+        draft.timestamp,
+        draft.doseGlucoseMgDl,
+        calculatorProfile,
+        activeInsulinUnits,
+        usesCalculation
+    ) {
+        val profile = calculatorProfile?.takeIf { usesCalculation } ?: return@remember null
+        val meal = JournalAmountAssist.uncoveredMeal(doseJournalEntries, presetsById, draft.timestamp)
+            ?: return@remember null
+        calculateInsulinForCarbs(
+            carbs = meal.carbsGrams,
+            protein = meal.proteinGrams,
+            fat = meal.fatGrams,
+            glucoseMgDl = draft.doseGlucoseMgDl,
+            profile = profile,
+            activeInsulinUnits = activeInsulinUnits
+        )?.totalInsulinUnits
+    }
+    // Computed for this moment, so it goes into the field and can be saved as it stands.
+    val suggestedAmount = when {
+        existingEntry != null -> null
+        draft.type == JournalEntryType.INSULIN && usesCalculation ->
+            openingHint?.takeIf { it.kind == StateDoseHintKind.INSULIN }?.amount
+        draft.type == JournalEntryType.CARBS ->
+            openingHint?.takeIf { it.kind == StateDoseHintKind.CARBS }?.amount
+        else -> null
+    }
+    // Only a guess: it sits dim in the empty field and takes a press of the stepper to become
+    // an amount. The meal case stays here too, because it can't tell a meal from a hypo
+    // treatment. Leave the insulin starting amount empty while the hint asks for carbs.
+    val amountStart = when {
+        existingEntry != null -> null
+        draft.type == JournalEntryType.CARBS -> carbHabit.usual
+        draft.type != JournalEntryType.INSULIN -> null
+        openingHint?.kind == StateDoseHintKind.CARBS -> null
+        else -> uncoveredMealDose ?: insulinHabit.usual
+    }
+    LaunchedEffect(existingEntry?.id, draft.type, suggestedAmount) {
+        if (existingEntry == null) {
+            draft = draft.withSuggestedAmount(suggestedAmount?.let(::formatFloatForEditor))
+        }
+    }
+    LaunchedEffect(existingEntry?.id, draft.type, draft.pairWithDose, calculationInsulinPresets) {
         if (
             existingEntry != null ||
             draft.insulinPresetId != null ||
@@ -396,7 +524,7 @@ fun JournalEntrySheet(
         ) {
             return@LaunchedEffect
         }
-        preferredInsulinPreset(activeInsulinPresets)?.let { preset ->
+        JournalDosePresetPolicy.preferredPreset(calculationInsulinPresets)?.let { preset ->
             draft = draft.copy(
                 insulinPresetId = preset.id,
                 title = preset.displayName
@@ -411,8 +539,18 @@ fun JournalEntrySheet(
         draft.doseGlucoseMgDl,
         draft.pairWithDose,
         calculatorProfile,
-        activeInsulinUnits
+        activeInsulinUnits,
+        selectedInsulinPreset?.useForCalculation
     ) {
+        if (
+            draft.type == JournalEntryType.INSULIN &&
+            selectedInsulinPreset?.useForCalculation != true
+        ) {
+            if (draft.pairWithDose || draft.pairedAmountText.isNotEmpty()) {
+                draft = draft.copy(pairWithDose = false, pairedAmountText = "")
+            }
+            return@LaunchedEffect
+        }
         if (!draft.pairWithDose || calculatorProfile == null) return@LaunchedEffect
         val suggestedPair = when (draft.type) {
             JournalEntryType.CARBS -> calculateInsulinForCarbs(
@@ -438,38 +576,73 @@ fun JournalEntrySheet(
         }
     }
 
-    ModalBottomSheet(
+    StableModalBottomSheet(
+        modifier = Modifier.testTag("journal_entry_sheet"),
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         dragHandle = { CompactSheetDragHandle() },
         containerColor = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        adaptiveHeight = true,
     ) {
+        // Inside the sheet, for its own window's keyboard inset.
+        val keyboard = WindowInsets.ime
+        val density = LocalDensity.current
+        val listState = rememberLazyListState()
+        val formFocus = remember { JournalFormFocus() }
+        FormAboveKeyboardEffect(listState, formFocus) { keyboard.getBottom(density) > 0 }
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxWidth()
+                // The sheet's top edge follows the list's height. Without this a type switch
+                // jumps the whole sheet to its new height in one frame.
+                // The viewport boundary must converge without rebounding past its target.
+                .animateSheetContentSize(isImeVisible = keyboard.getBottom(density) > 0)
                 .padding(horizontal = 20.dp)
                 .navigationBarsPadding(),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 2.dp, bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 4.dp, bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            item(key = "header") {
+            journalSheetItem(formFocus, key = "header") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = stringResource(
-                                when (draft.type) {
-                                    JournalEntryType.FINGERSTICK -> R.string.journal_type_bg_short
-                                    JournalEntryType.CARBS -> R.string.journal_type_food
-                                    else -> draft.type.labelRes()
-                                }
-                            ),
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        AnimatedContent(
+                            targetState = draft.type,
+                            transitionSpec = {
+                                fadeIn(animationSpec = ExpressiveMotion.defaultEffects())
+                                    .togetherWith(fadeOut(animationSpec = ExpressiveMotion.fastEffects()))
+                            },
+                            label = "journalSheetTitle"
+                        ) { type ->
+                            Text(
+                                text = type.journalActionLabel(),
+                                style = MaterialTheme.typography.headlineSmallEmphasized
+                            )
+                        }
+                        existingEntry?.source?.presentation()?.let { source ->
+                            // The icon on the row only explains itself for NFC; here the
+                            // origin is spelled out.
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = source.icon,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = stringResource(source.labelRes),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
 //                        Text(
 //                            text = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
 //                                .format(Date(draft.timestamp)),
@@ -478,107 +651,104 @@ fun JournalEntrySheet(
 //                        )
                     }
                     existingEntry?.id?.let { entryId ->
-                        IconButton(onClick = { onDelete?.invoke(entryId) }) {
-                            Icon(
-                                imageVector = Icons.Default.Delete,
-                                contentDescription = stringResource(R.string.delete),
-                                tint = MaterialTheme.colorScheme.error
-                            )
-                        }
-                    }
-                }
-            }
-
-            item(key = "type_selector") {
-                JournalTypeSelector(
-                    selectedType = draft.type,
-                    onTypeSelected = {
-                        draft = draft.copy(type = it).normalizedForType(unit, suggestedGlucoseMgDl, suggestedAmountFraction)
-                    }
-                )
-            }
-
-            item(key = "date_time") {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    JournalMetaCard(
-                        modifier = Modifier.weight(1f),
-                        icon = Icons.Default.Event,
-                        title = stringResource(R.string.date),
-                        value = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(draft.timestamp)),
-                        onClick = { showDatePicker = true }
-                    )
-                    JournalMetaCard(
-                        modifier = Modifier.weight(1f),
-                        icon = Icons.Default.AccessTime,
-                        title = stringResource(R.string.time),
-                        value = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(draft.timestamp)),
-                        onClick = { showTimePicker = true }
-                    )
-                }
-            }
-
-            when (draft.type) {
-                JournalEntryType.INSULIN -> {
-                    item(key = "insulin_presets") {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            activeInsulinPresets.forEach { preset ->
-                                JournalPresetPill(
-                                    preset = preset,
-                                    selected = draft.insulinPresetId == preset.id,
-                                    onClick = {
-                                        draft = draft.copy(
-                                            insulinPresetId = preset.id,
-                                            title = preset.displayName
-                                        )
-                                    }
+                        IconButtonTooltip(stringResource(R.string.delete)) {
+                            IconButton(onClick = { onDelete?.invoke(entryId) }, shapes = IconButtonDefaults.shapes()) {
+                                Icon(
+                                    imageVector = Symbols.DeleteFilled,
+                                    contentDescription = stringResource(R.string.delete),
+                                    tint = MaterialTheme.colorScheme.error
                                 )
                             }
                         }
                     }
-                    draft.insulinPresetId?.let { presetId ->
-                        presetsById[presetId]?.let { preset ->
-                            item(key = "insulin_window") {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    shape = RoundedCornerShape(18.dp)
-                                ) {
-                                    Text(
-                                        text = stringResource(
-                                            R.string.journal_active_window,
-                                            stringResource(R.string.minutes_short_format, preset.onsetMinutes),
-                                            stringResource(R.string.minutes_short_format, preset.durationMinutes)
-                                        ),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                                    )
-                                }
-                            }
-                        }
+                }
+            }
+
+            journalSheetItem(formFocus, key = "type_selector") {
+                JournalTypeSelector(
+                    selectedType = draft.type,
+                    onTypeSelected = {
+                        draft = draft.withoutSuggestedAmount()
+                            .copy(type = it)
+                            .normalizedForType(unit, suggestedGlucoseMgDl, suggestedAmountFraction)
                     }
-                    item(key = "insulin_amount") {
-                        JournalStepperField(
-                            value = draft.amountText,
-                            onValueChange = { draft = draft.copy(amountText = it) },
-                            onStep = { delta ->
-                                draft = draft.copy(amountText = adjustDecimalDraft(draft.amountText, delta, step = 0.5f))
-                            },
-                            label = stringResource(R.string.journal_type_insulin),
-                            suffix = "U",
-                            prominent = true
+                )
+            }
+
+            journalSheetItem(formFocus, key = "date_time") {
+                JournalDateTimeCard(
+                    date = DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(draft.timestamp)),
+                    time = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(draft.timestamp)),
+                    onDateClick = { showDatePicker = true },
+                    onTimeClick = { showTimePicker = true },
+                    onTimeLongClick = { draft = draft.copy(timestamp = System.currentTimeMillis()) }
+                )
+            }
+
+            when (draft.type) {
+                JournalEntryType.INSULIN -> {
+                    journalSheetItem(formFocus, key = "insulin_presets") {
+                        JournalInsulinPresetSelector(
+                            presets = activeInsulinPresets,
+                            selectedPresetId = draft.insulinPresetId,
+                            onPresetSelected = { preset ->
+                                draft = draft.copy(
+                                    insulinPresetId = preset.id,
+                                    title = preset.displayName,
+                                    pairWithDose = draft.pairWithDose && preset.useForCalculation,
+                                    pairedAmountText = draft.pairedAmountText.takeIf {
+                                        preset.useForCalculation
+                                    }.orEmpty()
+                                )
+                            }
                         )
                     }
-                    if (existingEntry == null && calculatorProfile != null) {
-                        item(key = "insulin_dose_assist") {
+                    val windowPresets = when {
+                        // Two pills: both windows stay visible, each under its own pill.
+                        activeInsulinPresets.size == 2 && (
+                            selectedInsulinPreset == null ||
+                                activeInsulinPresets.any { it.id == selectedInsulinPreset.id }
+                            ) -> activeInsulinPresets
+                        selectedInsulinPreset != null -> listOf(selectedInsulinPreset)
+                        else -> emptyList()
+                    }
+                    if (windowPresets.isNotEmpty()) {
+                        journalSheetItem(formFocus, key = "insulin_window") {
+                            JournalInsulinWindowCard(presets = windowPresets)
+                        }
+                    }
+                    journalSheetItem(formFocus, key = "insulin_amount") {
+                        JournalStepperField(
+                            value = draft.amountText,
+                            onValueChange = { draft = draft.copy(amountText = it, amountSuggested = false) },
+                            onStep = { delta ->
+                                draft = draft.copy(
+                                    amountText = adjustDecimalDraft(draft.amountText, delta, insulinHabit.step, amountStart),
+                                    amountSuggested = false
+                                )
+                            },
+                            label = stringResource(R.string.journal_type_insulin),
+                            suffix = stringResource(R.string.unit_insulin_short),
+                            prominent = true,
+                            placeholder = amountStart?.let(::formatFloatForEditor),
+                            caption = stringResource(R.string.journal_amount_suggested),
+                            showCaption = draft.amountSuggested
+                        )
+                    }
+                    if (
+                        existingEntry == null &&
+                        calculatorProfile != null &&
+                        selectedInsulinPreset?.useForCalculation == true
+                    ) {
+                        journalSheetItem(formFocus, key = "insulin_dose_assist") {
                             JournalDoseAssistCard(
                                 draft = draft,
                                 profile = calculatorProfile,
-                                activeInsulinPresets = activeInsulinPresets,
+                                calculationInsulinPresets = calculationInsulinPresets,
                                 activeInsulinUnits = activeInsulinUnits,
                                 unit = unit,
+                                insulinStep = insulinHabit.step,
+                                carbStep = carbHabit.step,
                                 onDraftChange = { draft = it }
                             )
                         }
@@ -586,42 +756,41 @@ fun JournalEntrySheet(
                 }
 
                 JournalEntryType.CARBS -> {
-                    if (activeFoods.isNotEmpty()) {
-                        item(key = "carbs_foods") {
-                            JournalFoodLibrarySelector(
-                                foods = activeFoods,
-                                selectedFoodId = draft.foodId,
-                                selectedItems = draft.foodItems,
-                                foodMacrosEnabled = foodMacrosEnabled,
-                                onFoodSelected = { food -> draft = draft.withFood(food, foodMacrosEnabled) },
-                                onFoodAdded = { food -> draft = draft.plusFood(food, foodMacrosEnabled) },
-                                onFoodRemoved = { index -> draft = draft.removeFoodAt(index, foodMacrosEnabled) },
-                                onFoodImported = onSaveFood,
-                                onManualSelected = {
-                                    draft = draft.copy(
-                                        foodId = null,
-                                        title = "",
-                                        foodItems = emptyList(),
-                                        proteinText = if (foodMacrosEnabled) draft.proteinText else "",
-                                        fatText = if (foodMacrosEnabled) draft.fatText else ""
-                                    )
-                                }
-                            )
-                        }
-                    }
-                    item(key = "carbs_amount") {
-                        JournalStepperField(
-                            value = draft.amountText,
-                            onValueChange = { draft = draft.copy(amountText = it) },
-                            onStep = { delta ->
-                                draft = draft.copy(amountText = adjustDecimalDraft(draft.amountText, delta, step = 5f))
-                            },
-                            label = stringResource(R.string.journal_type_food),
-                            suffix = "g",
-                            prominent = true
+                    if (foodLibraryEnabled) {
+                        journalFoodRows(
+                            row = { key, content -> journalSheetItem(formFocus, key, content) },
+                            state = foodPicker,
+                            suggestions = foodSuggestions,
+                            items = draft.foodItems,
+                            macrosEnabled = foodMacrosEnabled,
+                            onlineEnabled = foodOnlineEnabled,
+                            onItemsChange = { draft = draft.withFoodItems(it, foodMacrosEnabled) },
+                            onAddFood = { food ->
+                                foodPicker.openItem = draft.foodItems.size
+                                draft = draft.withFoodItems(draft.foodItems + JournalDraftFoodItem(food, FoodMath.defaultAmount(food)), foodMacrosEnabled)
+                            }
                         )
                     }
-                    item(key = "carbs_meal_shape") {
+                    journalSheetItem(formFocus, key = "carbs_amount") {
+                        JournalStepperField(
+                            value = draft.amountText,
+                            onValueChange = { draft = draft.copy(amountText = it, amountSuggested = false, recordFoodUses = false) },
+                            onStep = { delta ->
+                                draft = draft.copy(
+                                    amountText = adjustDecimalDraft(draft.amountText, delta, carbHabit.step, amountStart),
+                                    amountSuggested = false,
+                                    recordFoodUses = false
+                                )
+                            },
+                            label = stringResource(R.string.journal_type_food),
+                            suffix = stringResource(R.string.unit_carbs_short),
+                            prominent = true,
+                            placeholder = amountStart?.let(::formatFloatForEditor),
+                            caption = stringResource(R.string.journal_amount_suggested),
+                            showCaption = draft.amountSuggested
+                        )
+                    }
+                    journalSheetItem(formFocus, key = "carbs_meal_shape") {
                         JournalMealShapeSelector(
                             durationText = draft.durationText,
                             onShapeSelected = { shape ->
@@ -630,7 +799,7 @@ fun JournalEntrySheet(
                         )
                     }
                     if (foodMacrosEnabled) {
-                        item(key = "carbs_macros") {
+                        journalSheetItem(formFocus, key = "carbs_macros") {
                             JournalMacroFields(
                                 proteinText = draft.proteinText,
                                 fatText = draft.fatText,
@@ -639,14 +808,20 @@ fun JournalEntrySheet(
                             )
                         }
                     }
-                    if (existingEntry == null && calculatorProfile != null) {
-                        item(key = "carbs_dose_assist") {
+                    if (
+                        existingEntry == null &&
+                        calculatorProfile != null &&
+                        calculationInsulinPresets.isNotEmpty()
+                    ) {
+                        journalSheetItem(formFocus, key = "carbs_dose_assist") {
                             JournalDoseAssistCard(
                                 draft = draft,
                                 profile = calculatorProfile,
-                                activeInsulinPresets = activeInsulinPresets,
+                                calculationInsulinPresets = calculationInsulinPresets,
                                 activeInsulinUnits = activeInsulinUnits,
                                 unit = unit,
+                                insulinStep = insulinHabit.step,
+                                carbStep = carbHabit.step,
                                 onDraftChange = { draft = it }
                             )
                         }
@@ -654,7 +829,7 @@ fun JournalEntrySheet(
                 }
 
                 JournalEntryType.FINGERSTICK -> {
-                    item(key = "fingerstick_amount") {
+                    journalSheetItem(formFocus, key = "fingerstick_amount") {
                         JournalStepperField(
                             value = draft.glucoseText,
                             onValueChange = { draft = draft.copy(glucoseText = it) },
@@ -670,16 +845,15 @@ fun JournalEntrySheet(
                 }
 
                 JournalEntryType.ACTIVITY -> {
-                    item(key = "activity_name") {
-                        OutlinedTextField(
+                    journalSheetItem(formFocus, key = "activity_name") {
+                        JournalTextField(
                             value = draft.title,
                             onValueChange = { draft = draft.copy(title = it) },
-                            modifier = Modifier.fillMaxWidth(),
-                            label = { Text(text = stringResource(R.string.name).trimTrailingLabel()) },
+                            label = stringResource(R.string.name).trimTrailingLabel(),
                             singleLine = true
                         )
                     }
-                    item(key = "activity_duration") {
+                    journalSheetItem(formFocus, key = "activity_duration") {
                         JournalStepperField(
                             value = draft.durationText,
                             onValueChange = { draft = draft.copy(durationText = it.filter(Char::isDigit)) },
@@ -691,7 +865,7 @@ fun JournalEntrySheet(
                             keyboardType = KeyboardType.Number
                         )
                     }
-                    item(key = "activity_intensity") {
+                    journalSheetItem(formFocus, key = "activity_intensity") {
                         JournalIntensitySelector(
                             selectedIntensity = draft.intensity,
                             onIntensitySelected = { draft = draft.copy(intensity = it) }
@@ -700,33 +874,65 @@ fun JournalEntrySheet(
                 }
 
                 JournalEntryType.NOTE -> {
-                    item(key = "note_title") {
-                        OutlinedTextField(
+                    journalSheetItem(formFocus, key = "note_title") {
+                        JournalTextField(
                             value = draft.title,
                             onValueChange = { draft = draft.copy(title = it) },
-                            modifier = Modifier.fillMaxWidth(),
-                            label = { Text(text = stringResource(R.string.name).trimTrailingLabel()) },
+                            label = stringResource(R.string.name).trimTrailingLabel(),
                             singleLine = true
                         )
                     }
                 }
+
+                // Imported from AAPS; no editor fields.
+                JournalEntryType.TEMP_BASAL -> Unit
             }
 
-            item(key = "note_field") {
-                OutlinedTextField(
+            journalSheetItem(formFocus, key = "note_field") {
+                val noteFieldExpanded = draft.type == JournalEntryType.NOTE ||
+                        noteFieldFocused ||
+                        draft.note.contains('\n')
+                val noteFieldMinHeight by animateDpAsState(
+                    targetValue = when {
+                        draft.type == JournalEntryType.NOTE -> 132.dp
+                        noteFieldExpanded -> 96.dp
+                        else -> 56.dp
+                    },
+                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                    label = "journalNoteFieldHeight"
+                )
+                JournalTextField(
                     value = draft.note,
                     onValueChange = { draft = draft.copy(note = it) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = if (draft.type == JournalEntryType.NOTE) 132.dp else 96.dp),
-                    label = { Text(stringResource(R.string.journal_note_label)) },
-                    singleLine = false,
-                    maxLines = if (draft.type == JournalEntryType.NOTE) 5 else 3
+                        .heightIn(min = noteFieldMinHeight)
+                        .onFocusChanged { noteFieldFocused = it.isFocused },
+                    label = stringResource(R.string.journal_note_label),
+                    singleLine = !noteFieldExpanded,
+                    maxLines = when {
+                        draft.type == JournalEntryType.NOTE -> 5
+                        noteFieldExpanded -> 3
+                        else -> 1
+                    }
                 )
             }
 
-            item(key = "save_button") {
-                FilledTonalButton(
+            journalSheetItem(formFocus, key = "save_button") {
+                // Switching type often flips Save between enabled and disabled; fade the fill
+                // instead of letting it blink.
+                val defaultSaveColors = ButtonDefaults.buttonColors()
+                val saveContainerColor by animateColorAsState(
+                    targetValue = if (canSave) defaultSaveColors.containerColor else defaultSaveColors.disabledContainerColor,
+                    animationSpec = ExpressiveMotion.defaultEffects(),
+                    label = "journalSaveContainer"
+                )
+                val saveContentColor by animateColorAsState(
+                    targetValue = if (canSave) defaultSaveColors.contentColor else defaultSaveColors.disabledContentColor,
+                    animationSpec = ExpressiveMotion.defaultEffects(),
+                    label = "journalSaveContent"
+                )
+                Button(
                     onClick = {
                         if (canSave) {
                             if (saveInputs.size > 1) {
@@ -737,17 +943,32 @@ fun JournalEntrySheet(
                         }
                     },
                     enabled = canSave,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                    )
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    shapes = ButtonDefaults.shapes(shape = RoundedCornerShape(16.dp)),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = saveContainerColor,
+                        contentColor = saveContentColor,
+                        disabledContainerColor = saveContainerColor,
+                        disabledContentColor = saveContentColor
+                    ),
+                    contentPadding = ButtonDefaults.ContentPadding
                 ) {
-                    Icon(
-                        imageVector = journalTypeIcon(draft.type),
-                        contentDescription = null
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
+                    AnimatedContent(
+                        targetState = draft.type,
+                        transitionSpec = {
+                            fadeIn(animationSpec = ExpressiveMotion.defaultEffects())
+                                .togetherWith(fadeOut(animationSpec = ExpressiveMotion.fastEffects()))
+                        },
+                        label = "journalSaveIcon"
+                    ) { type ->
+                        Icon(
+                            imageVector = journalTypeIcon(type),
+                            contentDescription = null
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
                     Text(text = stringResource(R.string.save))
                 }
             }
@@ -766,12 +987,14 @@ fun JournalEntrySheet(
                         draft = draft.copy(timestamp = mergeJournalDate(draft.timestamp, selected))
                     }
                     showDatePicker = false
-                }) {
+                },
+                    shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.TextButtonContentPadding) {
                     Text(text = stringResource(R.string.ok))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showDatePicker = false }) {
+                TextButton(onClick = { showDatePicker = false }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
                     Text(text = stringResource(R.string.cancel))
                 }
             }
@@ -797,7 +1020,7 @@ fun JournalEntrySheet(
                     modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.Center
                 ) {
-                    TimePicker(state = timePickerState)
+                    TimePicker(state = timePickerState, shapes = TimePickerDefaults.shapes(), colors = TimePickerDefaults.colors())
                 }
             },
             confirmButton = {
@@ -809,17 +1032,150 @@ fun JournalEntrySheet(
                         )
                     )
                     showTimePicker = false
-                }) {
+                },
+                    shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.TextButtonContentPadding) {
                     Text(text = stringResource(R.string.ok))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showTimePicker = false }) {
-                    Text(text = stringResource(R.string.cancel))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = {
+                            draft = draft.copy(timestamp = System.currentTimeMillis())
+                            showTimePicker = false
+                        },
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.TextButtonContentPadding
+                    ) {
+                        Text(text = stringResource(R.string.now))
+                    }
+                    TextButton(onClick = { showTimePicker = false }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
+                        Text(text = stringResource(R.string.cancel))
+                    }
                 }
             }
         )
     }
+}
+
+/** Which row of a form holds the keyboard focus. */
+@Stable
+internal class JournalFormFocus {
+    var rowKey by mutableStateOf<Any?>(null)
+        private set
+
+    fun onRowFocusChanged(key: Any, state: FocusState) {
+        if (state.hasFocus) {
+            rowKey = key
+        } else if (rowKey == key) {
+            rowKey = null
+        }
+    }
+}
+
+/**
+ * The keyboard cuts a tall form off wherever it lands, usually short of Save. This slides the form
+ * up with it as far as the form's end, but stops once the row being typed in reaches the top of
+ * the list: seeing that row matters more than seeing Save.
+ *
+ * Only the keyboard and the focused row move anything, so a scroll by hand stays where it was put.
+ */
+@Composable
+internal fun FormAboveKeyboardEffect(
+    listState: LazyListState,
+    focus: JournalFormFocus,
+    isKeyboardUp: () -> Boolean
+) {
+    val keyboardUp by rememberUpdatedState(isKeyboardUp)
+    val rowGap = with(LocalDensity.current) { JournalFormRowGap.roundToPx() }
+    LaunchedEffect(listState, focus) {
+        var lastViewport = Int.MAX_VALUE
+        var lastRow: Any? = null
+        var lastRowSize: Int? = null
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            val row = focus.rowKey
+            Triple(layout.viewportSize.height, row, layout.visibleItemsInfo.firstOrNull { it.key == row }?.size)
+        }.collect { (viewport, row, rowSize) ->
+            val keyboardRose = viewport < lastViewport
+            val focusMoved = row != lastRow
+            // A row scrolled off and back has no size in between; that is not it growing.
+            val rowResized = rowSize != null && lastRowSize != null && rowSize != lastRowSize
+            lastViewport = viewport
+            lastRow = row
+            lastRowSize = rowSize ?: lastRowSize.takeIf { !focusMoved }
+            if (!keyboardUp() || !(keyboardRose || focusMoved || rowResized)) return@collect
+            val layout = listState.layoutInfo
+            val item = layout.visibleItemsInfo.firstOrNull { it.key == row } ?: return@collect
+            val roomAboveRow = item.offset - layout.viewportStartOffset - rowGap
+            // Not suspending: another scroll taking over must not cancel this effect.
+            if (roomAboveRow > 0) listState.dispatchRawDelta(roomAboveRow.toFloat())
+        }
+    }
+}
+
+private val JournalFormRowGap = 12.dp
+
+/**
+ * Switching the entry type swaps the middle of the sheet. Rows that stay glide to their new place
+ * on the spatial spring; rows that come or go cross-fade on the effects springs, which never
+ * overshoot.
+ */
+private fun LazyListScope.journalSheetItem(
+    focus: JournalFormFocus,
+    key: String,
+    content: @Composable () -> Unit
+) {
+    item(key = key) {
+        Box(
+            modifier = Modifier
+                .animateItem(
+                    fadeInSpec = ExpressiveMotion.defaultEffects(),
+                    placementSpec = ExpressiveMotion.defaultSpatial(),
+                    fadeOutSpec = ExpressiveMotion.fastEffects()
+                )
+                .onFocusChanged { focus.onRowFocusChanged(key, it) }
+        ) {
+            content()
+        }
+    }
+}
+
+/** A saved nutrient can recover the amount; otherwise only the saved meal totals are known. */
+internal fun restoredFoodItem(food: JournalFood, entry: JournalEntry): JournalDraftFoodItem {
+    val factor = listOf(
+        entry.amount to food.carbsGrams,
+        entry.proteinGrams to food.proteinGrams,
+        entry.fatGrams to food.fatGrams
+    ).firstNotNullOfOrNull { (saved, reference) ->
+        if (saved != null && saved.isFinite() && saved > 0f && reference != null && reference > 0f) saved / reference else null
+    }
+    val matches = factor != null && listOf(
+        entry.amount to food.carbsGrams,
+        entry.proteinGrams to food.proteinGrams,
+        entry.fatGrams to food.fatGrams
+    ).all { (saved, reference) -> saved == null || reference != null && kotlin.math.abs(saved - reference * factor) <= 0.1f }
+    if (matches) {
+        // The draft's recordFoodUses gate keeps an untouched reopen from learning a use.
+        // A real edit may remember this amount because it uses the library's own units.
+        return JournalDraftFoodItem(food.toFoodItem(), tk.glucodata.data.food.FoodAmount(factor!! * (food.referenceGrams ?: 1f)))
+    }
+    // One saved portion of unknown weight. Its macros are exactly the entry's totals, so
+    // adding another food preserves them even if the library definition has since changed.
+    val snapshot = food.toFoodItem().copy(
+        key = "journal:" + entry.id,
+        name = entry.title,
+        referenceGrams = null,
+        portions = emptyList(),
+        carbs = entry.amount ?: 0f,
+        protein = entry.proteinGrams,
+        fat = entry.fatGrams,
+        fiber = null,
+        kcal = null,
+        lastAmount = null
+    )
+    return JournalDraftFoodItem(snapshot, tk.glucodata.data.food.FoodAmount(1f), rememberUse = false)
 }
 
 private fun buildDraft(
@@ -874,46 +1230,26 @@ private fun buildDraft(
     )
 }
 
-private fun preferredInsulinPreset(
-    presets: List<JournalInsulinPreset>
-): JournalInsulinPreset? {
-    val sortedPresets = presets.sortedBy { it.sortOrder }
-    return sortedPresets.firstOrNull { it.countsTowardIob } ?: sortedPresets.firstOrNull()
-}
-
-private fun JournalEntryDraft.withFood(
-    food: JournalFood,
-    foodMacrosEnabled: Boolean
-): JournalEntryDraft {
-    val item = food.toDraftFoodItem()
-    return copy(
-        foodId = food.id.takeIf { it > 0L },
-        title = food.displayName,
-        amountText = formatFloatForEditor(item.carbsGrams),
-        proteinText = if (foodMacrosEnabled) item.proteinGrams?.let(::formatFloatForEditor).orEmpty() else "",
-        fatText = if (foodMacrosEnabled) item.fatGrams?.let(::formatFloatForEditor).orEmpty() else "",
-        durationText = item.absorptionMinutes.toString(),
-        foodItems = listOf(item)
+/**
+ * Puts [suggestion] in an amount nobody has entered, and keeps an earlier suggestion in step with
+ * it. Anything the person typed, stepped or picked stays.
+ */
+private fun JournalEntryDraft.withSuggestedAmount(suggestion: String?): JournalEntryDraft = when {
+    amountSuggested || amountText.isBlank() -> copy(
+        amountText = suggestion.orEmpty(),
+        amountSuggested = suggestion != null
     )
+    else -> this
 }
 
-private fun JournalEntryDraft.plusFood(
-    food: JournalFood,
-    foodMacrosEnabled: Boolean
-): JournalEntryDraft {
-    val items = foodItems + food.toDraftFoodItem()
-    return copyWithFoodItems(items, foodMacrosEnabled)
-}
+private fun JournalEntryDraft.withoutSuggestedAmount(): JournalEntryDraft =
+    if (amountSuggested) copy(amountText = "", amountSuggested = false) else this
 
-private fun JournalEntryDraft.removeFoodAt(
-    index: Int,
-    foodMacrosEnabled: Boolean
-): JournalEntryDraft {
-    if (index !in foodItems.indices) return this
-    return copyWithFoodItems(foodItems.filterIndexed { itemIndex, _ -> itemIndex != index }, foodMacrosEnabled)
-}
-
-private fun JournalEntryDraft.copyWithFoodItems(
+/**
+ * The draft with its meal set to [items]: the amount, the macros and the title follow the
+ * foods, and so does the time the meal takes, unless every food says its own.
+ */
+internal fun JournalEntryDraft.withFoodItems(
     items: List<JournalDraftFoodItem>,
     foodMacrosEnabled: Boolean
 ): JournalEntryDraft {
@@ -922,61 +1258,37 @@ private fun JournalEntryDraft.copyWithFoodItems(
             foodId = null,
             title = "",
             amountText = "",
+            amountSuggested = false,
             proteinText = "",
             fatText = "",
             durationText = JournalMealShape.MIXED.durationMinutes.toString(),
             foodItems = emptyList()
         )
     }
-    val carbs = items.sumOf { it.carbsGrams.toDouble() }.toFloat()
-    val protein = items.sumOf { (it.proteinGrams ?: 0f).toDouble() }.toFloat()
-    val fat = items.sumOf { (it.fatGrams ?: 0f).toDouble() }.toFloat()
-    val duration = items.maxOf { it.absorptionMinutes }
+    val nutrients = items.map { it.nutrients }
+    val carbs = nutrients.sumOf { it.carbs.toDouble() }.toFloat()
+    val protein = nutrients.sumOf { (it.protein ?: 0f).toDouble() }.toFloat()
+    val fat = nutrients.sumOf { (it.fat ?: 0f).toDouble() }.toFloat()
+    val ownDurations = items.mapNotNull { it.food.absorptionMinutes }
+    val duration = if (ownDurations.size == items.size) {
+        ownDurations.max()
+    } else {
+        maxOf(ownDurations.maxOrNull() ?: 0, FoodMath.estimatedAbsorptionMinutes(carbs, protein, fat))
+    }
     return copy(
-        foodId = items.singleOrNull()?.sourceFoodId,
-        title = items.joinToString(" + ") { it.displayName }.take(80),
-        amountText = formatFloatForEditor(carbs),
-        proteinText = if (foodMacrosEnabled) formatFloatForEditor(protein) else "",
-        fatText = if (foodMacrosEnabled) formatFloatForEditor(fat) else "",
+        foodId = items.singleOrNull()?.food?.libraryId,
+        title = items.joinToString(" + ") { it.food.name.trim() }.take(80),
+        amountText = formatFloatForEditor(roundToTenth(carbs)),
+        amountSuggested = false,
+        proteinText = if (foodMacrosEnabled) formatFloatForEditor(roundToTenth(protein)) else "",
+        fatText = if (foodMacrosEnabled) formatFloatForEditor(roundToTenth(fat)) else "",
         durationText = duration.coerceIn(15, 480).toString(),
-        foodItems = items
+        foodItems = items,
+        recordFoodUses = true
     )
 }
 
-private fun JournalFood.toDraftFoodItem(): JournalDraftFoodItem {
-    return JournalDraftFoodItem(
-        sourceFoodId = id.takeIf { it > 0L },
-        displayName = displayName,
-        carbsGrams = carbsGrams,
-        proteinGrams = proteinGrams,
-        fatGrams = fatGrams,
-        absorptionMinutes = absorptionMinutes,
-        accentColor = accentColor
-    )
-}
-
-private fun JournalFood.toLibraryFoodInput(sortOrder: Int): JournalFoodInput {
-    return JournalFoodInput(
-        displayName = displayName,
-        carbsGrams = carbsGrams,
-        proteinGrams = proteinGrams,
-        fatGrams = fatGrams,
-        absorptionMinutes = absorptionMinutes,
-        accentColor = accentColor,
-        isBuiltIn = false,
-        isArchived = false,
-        sortOrder = sortOrder
-    )
-}
-
-private fun JournalFood.scaledForPortion(portionGrams: Float): JournalFood {
-    val scale = (portionGrams / 100f).coerceIn(0.01f, 20f)
-    return copy(
-        carbsGrams = carbsGrams * scale,
-        proteinGrams = proteinGrams?.let { it * scale },
-        fatGrams = fatGrams?.let { it * scale }
-    )
-}
+private fun roundToTenth(value: Float): Float = (value * 10f).roundToInt() / 10f
 
 private fun JournalEntryDraft.normalizedForType(
     unit: String,
@@ -1044,7 +1356,8 @@ private fun JournalEntryDraft.normalizedForType(
             pairedAmountText = ""
         )
 
-        JournalEntryType.NOTE -> copy(
+        JournalEntryType.NOTE,
+        JournalEntryType.TEMP_BASAL -> copy(
             amountText = "",
             glucoseText = "",
             durationText = "",
@@ -1060,7 +1373,7 @@ private fun JournalEntryDraft.normalizedForType(
     }
 }
 
-private fun JournalEntryDraft.toInput(
+internal fun JournalEntryDraft.toInput(
     unit: String,
     sensorSerial: String?,
     presetsById: Map<Long, JournalInsulinPreset>,
@@ -1102,7 +1415,12 @@ private fun JournalEntryDraft.toInput(
                 durationMinutes = absorptionMinutes,
                 foodId = foodId?.takeIf { it > 0L },
                 proteinGrams = if (foodMacrosEnabled) proteinText.parseFloatOrNull()?.coerceAtLeast(0f) else null,
-                fatGrams = if (foodMacrosEnabled) fatText.parseFloatOrNull()?.coerceAtLeast(0f) else null
+                fatGrams = if (foodMacrosEnabled) fatText.parseFloatOrNull()?.coerceAtLeast(0f) else null,
+                // A food still at zero was never filled in; the library has nothing to learn from it.
+                foodItemCount = foodItems.size,
+                foodUses = foodItems.takeIf { recordFoodUses }.orEmpty()
+                    .filter { it.rememberUse && it.amount.quantity > 0f && it.food.name.isNotBlank() }
+                    .map { JournalFoodUse(it.food, it.amount) }
             )
         }
 
@@ -1149,6 +1467,9 @@ private fun JournalEntryDraft.toInput(
                 glucoseValueMgDl = chartAnchorGlucoseMgDl
             )
         }
+
+        // Imported from AAPS; never entered or edited in the journal sheet.
+        JournalEntryType.TEMP_BASAL -> null
     }
 }
 
@@ -1203,9 +1524,11 @@ private fun JournalEntryDraft.toInputs(
 private fun JournalDoseAssistCard(
     draft: JournalEntryDraft,
     profile: JournalDoseProfile,
-    activeInsulinPresets: List<JournalInsulinPreset>,
+    calculationInsulinPresets: List<JournalInsulinPreset>,
     activeInsulinUnits: Float,
     unit: String,
+    insulinStep: Float,
+    carbStep: Float,
     onDraftChange: (JournalEntryDraft) -> Unit
 ) {
     val insulinSuggestion = remember(
@@ -1252,7 +1575,7 @@ private fun JournalDoseAssistCard(
                 pairedAmountText = if (enabled) pairAmount.orEmpty() else "",
                 insulinPresetId = when {
                     draft.type == JournalEntryType.CARBS && enabled -> draft.insulinPresetId
-                        ?: preferredInsulinPreset(activeInsulinPresets)?.id
+                        ?: JournalDosePresetPolicy.preferredPreset(calculationInsulinPresets)?.id
                     draft.type == JournalEntryType.CARBS -> null
                     else -> draft.insulinPresetId
                 }
@@ -1263,22 +1586,21 @@ private fun JournalDoseAssistCard(
     Surface(
         modifier = Modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.68f),
-        shape = RoundedCornerShape(22.dp)
+        shape = RoundedCornerShape(20.dp)
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(9.dp)
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = stringResource(R.string.journal_dose_math_title),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.labelLargeEmphasized,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f)
                 )
                 Text(
-                    text = stringResource(R.string.predictive_carb_ratio_value, profile.carbRatioGramsPerUnit),
+                    text = stringResource(R.string.predictive_carb_ratio_value, tk.glucodata.ui.formatCarbRatio(profile.carbRatioGramsPerUnit)),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1292,8 +1614,7 @@ private fun JournalDoseAssistCard(
                             R.string.journal_dose_suggested_insulin,
                             suggestion?.totalInsulinUnits?.let(::formatInsulinDose) ?: "—"
                         ),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.titleMediumEmphasized,
                         color = if (suggestion != null) {
                             MaterialTheme.colorScheme.onSurface
                         } else {
@@ -1307,21 +1628,21 @@ private fun JournalDoseAssistCard(
                         JournalDoseMetric(
                             label = stringResource(
                                 R.string.journal_dose_food_component,
-                                "${suggestion?.foodInsulinUnits?.let(::formatInsulinComponent) ?: "—"} U"
+                                stringResource(R.string.unit_insulin_value, suggestion?.foodInsulinUnits?.let(::formatInsulinComponent) ?: "—")
                             )
                         )
                         if (suggestion != null && suggestion.correctionInsulinUnits > 0f) {
                             JournalDoseMetric(
                                 label = stringResource(
                                     R.string.journal_dose_correction_component,
-                                    "${formatInsulinComponent(suggestion.correctionInsulinUnits)} U"
+                                    stringResource(R.string.unit_insulin_value, formatInsulinComponent(suggestion.correctionInsulinUnits))
                                 )
                             )
                         }
                         if (suggestion != null && suggestion.activeInsulinCreditUnits > 0f) {
                             JournalDoseMetric(
                                 label = "${stringResource(R.string.IOB)} -" +
-                                        "${formatInsulinComponent(suggestion.activeInsulinCreditUnits)} U"
+                                        stringResource(R.string.unit_insulin_value, formatInsulinComponent(suggestion.activeInsulinCreditUnits))
                             )
                         }
                         draft.doseGlucoseMgDl?.let { glucose ->
@@ -1336,8 +1657,7 @@ private fun JournalDoseAssistCard(
                             R.string.journal_dose_covers_carbs,
                             coveredCarbsSuggestion?.let(::formatCarbDose) ?: "—"
                         ),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.titleMediumEmphasized,
                         color = if (coveredCarbsSuggestion != null) {
                             MaterialTheme.colorScheme.onSurface
                         } else {
@@ -1366,10 +1686,12 @@ private fun JournalDoseAssistCard(
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     }
-                )
+                ),
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.ContentPadding
             ) {
                 Icon(
-                    imageVector = if (draft.type == JournalEntryType.CARBS) Icons.Default.Vaccines else Icons.Default.Restaurant,
+                    imageVector = if (draft.type == JournalEntryType.CARBS) Symbols.VaccinesFilled else Symbols.RestaurantFilled,
                     contentDescription = null
                 )
                 Spacer(modifier = Modifier.width(8.dp))
@@ -1382,7 +1704,7 @@ private fun JournalDoseAssistCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        activeInsulinPresets.forEach { preset ->
+                        calculationInsulinPresets.forEach { preset ->
                             JournalPresetPill(
                                 preset = preset,
                                 selected = draft.insulinPresetId == preset.id,
@@ -1402,7 +1724,7 @@ private fun JournalDoseAssistCard(
                     value = draft.pairedAmountText,
                     onValueChange = { onDraftChange(draft.copy(pairedAmountText = it)) },
                     onStep = { delta ->
-                        val step = if (draft.type == JournalEntryType.CARBS) 0.5f else 5f
+                        val step = if (draft.type == JournalEntryType.CARBS) insulinStep else carbStep
                         onDraftChange(
                             draft.copy(
                                 pairedAmountText = adjustDecimalDraft(draft.pairedAmountText, delta, step)
@@ -1414,7 +1736,7 @@ private fun JournalDoseAssistCard(
                     } else {
                         stringResource(R.string.journal_type_food)
                     },
-                    suffix = if (draft.type == JournalEntryType.CARBS) "U" else "g"
+                    suffix = if (draft.type == JournalEntryType.CARBS) stringResource(R.string.unit_insulin_short) else stringResource(R.string.unit_carbs_short)
                 )
             }
         }
@@ -1467,772 +1789,6 @@ private fun JournalMealShapeSelector(
 }
 
 @Composable
-private fun JournalFoodLibrarySelector(
-    foods: List<JournalFood>,
-    selectedFoodId: Long?,
-    selectedItems: List<JournalDraftFoodItem>,
-    foodMacrosEnabled: Boolean,
-    onFoodSelected: (JournalFood) -> Unit,
-    onFoodAdded: (JournalFood) -> Unit,
-    onFoodRemoved: (Int) -> Unit,
-    onFoodImported: ((JournalFoodInput) -> Unit)? = null,
-    onManualSelected: () -> Unit
-) {
-    var expanded by remember { mutableStateOf(false) }
-    var query by remember { mutableStateOf("") }
-    var legacyFoods by remember { mutableStateOf(emptyList<JournalFood>()) }
-    var expandedFoodId by remember { mutableStateOf<Long?>(null) }
-    var expandedFoodDetails by remember { mutableStateOf<LegacyJournalFoodDatabase.FoodDetails?>(null) }
-    var expandedPortionText by remember { mutableStateOf("100") }
-    val haptics = LocalHapticFeedback.current
-    val focusRequester = remember { FocusRequester() }
-    val keyboardController = LocalSoftwareKeyboardController.current
-    val selectedFood = remember(foods, selectedFoodId) { foods.firstOrNull { it.id == selectedFoodId } }
-    val visibleItems = remember(selectedItems, selectedFood) {
-        selectedItems.ifEmpty { selectedFood?.toDraftFoodItem()?.let(::listOf).orEmpty() }
-    }
-    LaunchedEffect(query) {
-        val needle = query.trim()
-        legacyFoods = if (needle.length >= 2) {
-            withContext(Dispatchers.Default) {
-                LegacyJournalFoodDatabase.search(needle, limit = 32)
-            }
-        } else {
-            emptyList()
-        }
-    }
-    LaunchedEffect(expanded) {
-        if (expanded) {
-            focusRequester.requestFocus()
-            keyboardController?.show()
-        } else {
-            keyboardController?.hide()
-        }
-    }
-    val filteredFoods = remember(foods, legacyFoods, query) {
-        val needle = query.trim()
-        val savedMatches = foods.matchFoodQuery(needle)
-        val savedNames = savedMatches.map { it.displayName.lowercase(Locale.ROOT) }.toSet()
-        (savedMatches + legacyFoods.filter { it.displayName.lowercase(Locale.ROOT) !in savedNames })
-            .take(if (needle.isBlank()) 10 else 36)
-    }
-    val savedFoodNames = remember(foods) {
-        foods.map { it.displayName.lowercase(Locale.ROOT) }.toSet()
-    }
-    LaunchedEffect(expandedFoodId) {
-        if (expandedFoodId != null) {
-            expandedPortionText = "100"
-        }
-    }
-    LaunchedEffect(expandedFoodId, filteredFoods) {
-        val food = filteredFoods.firstOrNull { it.id == expandedFoodId }
-        expandedFoodDetails = null
-        if (food != null) {
-            expandedFoodDetails = withContext(Dispatchers.Default) {
-                LegacyJournalFoodDatabase.details(food)
-            }
-        }
-    }
-
-    val containerShape = RoundedCornerShape(if (expanded) 32.dp else 28.dp)
-    val hasFoodSelection = visibleItems.isNotEmpty()
-    val containerColor = when {
-        expanded && !hasFoodSelection -> MaterialTheme.colorScheme.surfaceContainerLow
-        hasFoodSelection -> visibleItems.first().accentColor
-            .let { Color(it).copy(alpha = if (expanded) 0.12f else 0.14f) }
-        else -> MaterialTheme.colorScheme.surfaceContainerHigh
-    }
-
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(containerShape)
-            .animateContentSize(
-                animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioNoBouncy,
-                    stiffness = Spring.StiffnessMediumLow
-                )
-            ),
-        color = containerColor,
-        shape = containerShape
-    ) {
-        if (!expanded) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 72.dp)
-                    .clip(containerShape)
-                    .clickable {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        expanded = true
-                    }
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Restaurant,
-                    contentDescription = null,
-                    tint = visibleItems.firstOrNull()?.accentColor?.let(::Color)
-                        ?: MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(28.dp)
-                )
-                Spacer(modifier = Modifier.width(14.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = visibleItems.singleOrNull()?.displayName ?: stringResource(R.string.journal_add_food),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = if (visibleItems.isEmpty()) {
-                            stringResource(R.string.journal_food_choose_desc)
-                        } else {
-                            foodItemsSummary(visibleItems, foodMacrosEnabled)
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                Icon(
-                    imageVector = Icons.Default.Search,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-        } else {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.84f),
-                    shape = RoundedCornerShape(28.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 62.dp)
-                            .padding(start = 14.dp, end = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Search,
-                            contentDescription = null,
-                            tint = visibleItems.firstOrNull()?.accentColor?.let(::Color)
-                                ?: MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(26.dp)
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        BasicTextField(
-                            value = query,
-                            onValueChange = { query = it },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
-                            cursorBrush = SolidColor(MaterialTheme.colorScheme.onSurface),
-                            textStyle = MaterialTheme.typography.titleLarge.copy(
-                                color = MaterialTheme.colorScheme.onSurface
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .focusRequester(focusRequester),
-                            decorationBox = { innerTextField ->
-                                Box(contentAlignment = Alignment.CenterStart) {
-                                    if (query.isBlank()) {
-                                        Text(
-                                            text = stringResource(R.string.journal_food_search),
-                                            style = MaterialTheme.typography.titleLarge,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    innerTextField()
-                                }
-                            }
-                        )
-                        AnimatedVisibility(
-                            visible = query.isNotBlank(),
-                            enter = fadeIn(),
-                            exit = fadeOut()
-                        ) {
-                            IconButton(
-                                onClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    query = ""
-                                },
-                                modifier = Modifier.size(42.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = stringResource(R.string.clear),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(19.dp)
-                                )
-                            }
-                        }
-                        TextButton(
-                            onClick = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                query = ""
-                                expanded = false
-                            },
-                            shape = RoundedCornerShape(22.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
-                        ) {
-                            Text(
-                                text = stringResource(R.string.close),
-                                style = MaterialTheme.typography.labelLarge
-                            )
-                        }
-                    }
-                }
-
-                if (visibleItems.isNotEmpty()) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        visibleItems.forEachIndexed { index, item ->
-                            JournalSelectedFoodChip(
-                                item = item,
-                                foodMacrosEnabled = foodMacrosEnabled,
-                                onRemove = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    if (selectedItems.isEmpty() && selectedFood != null) {
-                                        onManualSelected()
-                                    } else {
-                                        onFoodRemoved(index)
-                                    }
-                                }
-                            )
-                        }
-                    }
-                }
-
-                AnimatedVisibility(
-                    visible = expanded,
-                    enter = expandVertically(
-                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                        expandFrom = Alignment.Top
-                    ) + fadeIn(),
-                    exit = shrinkVertically(
-                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                        shrinkTowards = Alignment.Top
-                    ) + fadeOut()
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        filteredFoods.forEach { food ->
-                            val rowExpanded = expandedFoodId == food.id
-                            val rowPortionGrams = parseFoodPortionGrams(expandedPortionText)
-                            val canSaveToLibrary = onFoodImported != null &&
-                                    LegacyJournalFoodDatabase.isLegacyFood(food) &&
-                                    food.displayName.lowercase(Locale.ROOT) !in savedFoodNames
-                            JournalFoodPickerRow(
-                                title = food.displayName,
-                                subtitle = foodMacroSummary(food, foodMacrosEnabled),
-                                color = Color(food.accentColor),
-                                selected = selectedFoodId == food.id || selectedItems.any { it.sourceFoodId == food.id },
-                                expanded = rowExpanded,
-                                onClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onFoodSelected(food)
-                                    expandedFoodId = null
-                                    expanded = false
-                                },
-                                onLongClick = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    expandedFoodId = if (rowExpanded) {
-                                        null
-                                    } else {
-                                        expandedPortionText = "100"
-                                        food.id
-                                    }
-                                },
-                                unselectedContainerColor = if (hasFoodSelection) {
-                                    MaterialTheme.colorScheme.surfaceContainerHigh
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceContainerHighest
-                                },
-                                detailsContent = {
-                                    JournalFoodCompositionDetails(
-                                        details = expandedFoodDetails,
-                                        color = Color(food.accentColor),
-                                        portionText = expandedPortionText,
-                                        onPortionTextChange = { expandedPortionText = it },
-                                        onSaveToLibrary = if (canSaveToLibrary) {
-                                            {
-                                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                onFoodImported?.invoke(food.toLibraryFoodInput(sortOrder = foods.size + 100))
-                                                expandedFoodId = null
-                                            }
-                                        } else {
-                                            null
-                                        }
-                                    )
-                                },
-                                trailingContent = {
-                                    FilledTonalIconButton(
-                                        onClick = {
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            onFoodAdded(
-                                                if (rowExpanded) {
-                                                    food.scaledForPortion(rowPortionGrams)
-                                                } else {
-                                                    food
-                                                }
-                                            )
-                                            if (rowExpanded) {
-                                                expandedFoodId = null
-                                            }
-                                        },
-                                        modifier = Modifier.size(40.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Add,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun List<JournalFood>.matchFoodQuery(query: String): List<JournalFood> {
-    val needle = query.trim()
-    if (needle.isBlank()) return this
-    val normalizedNeedle = needle.lowercase(Locale.ROOT)
-    val terms = normalizedNeedle
-        .split(Regex("\\s+"))
-        .filter { it.length >= 2 }
-        .distinct()
-    return mapNotNull { food ->
-        val name = food.displayName.lowercase(Locale.ROOT)
-        val allTermsMatch = terms.all { name.contains(it) }
-        if (!allTermsMatch) return@mapNotNull null
-        val score = when {
-            name == normalizedNeedle -> 0
-            name.startsWith(normalizedNeedle) -> 1
-            name.contains(normalizedNeedle) -> 2
-            else -> 3
-        }
-        RankedJournalFood(food, score)
-    }.sortedWith(
-        compareBy<RankedJournalFood> { it.score }
-            .thenBy { it.food.displayName.length }
-            .thenBy { it.food.displayName.lowercase(Locale.ROOT) }
-    ).map { it.food }
-}
-
-private data class RankedJournalFood(
-    val food: JournalFood,
-    val score: Int
-)
-
-@Composable
-private fun JournalSelectedFoodChip(
-    item: JournalDraftFoodItem,
-    foodMacrosEnabled: Boolean,
-    onRemove: () -> Unit
-) {
-    val color = Color(item.accentColor)
-    Surface(
-        color = color.copy(alpha = 0.18f),
-        shape = RoundedCornerShape(18.dp)
-    ) {
-        Row(
-            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .background(color, CircleShape)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Column(modifier = Modifier.widthIn(max = 180.dp)) {
-                Text(
-                    text = item.displayName,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = foodItemSummary(item, foodMacrosEnabled),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            IconButton(
-                onClick = onRemove,
-                modifier = Modifier.size(34.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Remove,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun JournalFoodPickerRow(
-    title: String,
-    subtitle: String,
-    color: Color,
-    selected: Boolean,
-    onClick: () -> Unit,
-    onLongClick: (() -> Unit)? = null,
-    expanded: Boolean = false,
-    unselectedContainerColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    detailsContent: (@Composable () -> Unit)? = null,
-    trailingContent: (@Composable () -> Unit)? = null
-) {
-    val shape = RoundedCornerShape(18.dp)
-    Surface(
-        color = if (selected) color.copy(alpha = 0.18f) else unselectedContainerColor,
-        shape = shape
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(shape)
-                .combinedClickable(
-                    onClick = onClick,
-                    onLongClick = onLongClick
-                )
-                .animateContentSize(
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = Spring.StiffnessMediumLow
-                    )
-                )
-                .padding(horizontal = 12.dp, vertical = 10.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(10.dp)
-                        .background(color, CircleShape)
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                trailingContent?.invoke()
-            }
-            AnimatedVisibility(
-                visible = expanded && detailsContent != null,
-                enter = expandVertically(
-                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                    expandFrom = Alignment.Top
-                ) + fadeIn(),
-                exit = shrinkVertically(
-                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                    shrinkTowards = Alignment.Top
-                ) + fadeOut()
-            ) {
-                Column(modifier = Modifier.padding(top = 10.dp)) {
-                    detailsContent?.invoke()
-                }
-            }
-        }
-    }
-}
-
-@Composable
-internal fun JournalFoodCompositionDetails(
-    details: LegacyJournalFoodDatabase.FoodDetails?,
-    color: Color,
-    portionText: String,
-    onPortionTextChange: (String) -> Unit,
-    onSaveToLibrary: (() -> Unit)? = null
-) {
-    if (details == null) return
-    val portionGrams = parseFoodPortionGrams(portionText)
-
-    fun updatePortion(value: Float) {
-        onPortionTextChange(formatFloatForEditor(value.coerceIn(1f, 2000f)))
-    }
-
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            text = stringResource(R.string.compositionof100gram),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            details.components.take(14).forEach { component ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = component.label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = formatFoodComponentValue(component.rawValue),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        textAlign = TextAlign.End,
-                        modifier = Modifier.widthIn(min = 46.dp)
-                    )
-                    Text(
-                        text = component.unit,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.End,
-                        modifier = Modifier.widthIn(min = 28.dp)
-                    )
-                }
-            }
-        }
-        Surface(
-            color = color.copy(alpha = 0.10f),
-            shape = RoundedCornerShape(24.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row(
-                modifier = Modifier.padding(6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                FilledTonalIconButton(
-                    onClick = { updatePortion(portionGrams - 10f) },
-                    modifier = Modifier.size(44.dp)
-                ) {
-                    Icon(Icons.Default.Remove, contentDescription = null)
-                }
-                BasicTextField(
-                    value = portionText,
-                    onValueChange = { value ->
-                        onPortionTextChange(
-                            value
-                                .filter { it.isDigit() || it == ',' || it == '.' }
-                                .take(6)
-                        )
-                    },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.onSurface),
-                    textStyle = MaterialTheme.typography.titleLarge.copy(
-                        color = MaterialTheme.colorScheme.onSurface,
-                        fontWeight = FontWeight.SemiBold,
-                        textAlign = TextAlign.Center
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 6.dp),
-                    decorationBox = { innerTextField ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center
-                        ) {
-                            Box(
-                                modifier = Modifier.weight(1f),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                innerTextField()
-                            }
-                            Text(
-                                text = "g",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                )
-                FilledTonalIconButton(
-                    onClick = { updatePortion(portionGrams + 10f) },
-                    modifier = Modifier.size(44.dp)
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null)
-                }
-            }
-        }
-        onSaveToLibrary?.let { saveToLibrary ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                TextButton(
-                    onClick = saveToLibrary,
-                    colors = ButtonDefaults.textButtonColors(contentColor = color)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Add,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(text = stringResource(R.string.journal_food_save_to_library))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun formatFoodComponentValue(rawValue: Int): String {
-    return when (rawValue) {
-        -3 -> stringResource(R.string.trace)
-        -2 -> stringResource(R.string.unknown)
-        else -> formatFloatForEditor(rawValue / 1000f)
-    }
-}
-
-private fun parseFoodPortionGrams(value: String): Float {
-    return value
-        .trim()
-        .replace(',', '.')
-        .toFloatOrNull()
-        ?.coerceIn(1f, 2000f)
-        ?: 100f
-}
-
-@Composable
-private fun foodMacroSummary(food: JournalFood, foodMacrosEnabled: Boolean): String {
-    return if (foodMacrosEnabled) {
-        stringResource(
-            R.string.journal_food_macro_summary,
-            formatFloatForEditor(food.carbsGrams),
-            formatFloatForEditor(food.proteinGrams ?: 0f),
-            formatFloatForEditor(food.fatGrams ?: 0f),
-            food.absorptionMinutes
-        )
-    } else {
-        stringResource(
-            R.string.journal_food_carb_summary,
-            formatFloatForEditor(food.carbsGrams),
-            food.absorptionMinutes
-        )
-    }
-}
-
-@Composable
-private fun foodItemsSummary(items: List<JournalDraftFoodItem>, foodMacrosEnabled: Boolean): String {
-    val carbs = items.sumOf { it.carbsGrams.toDouble() }.toFloat()
-    val protein = items.sumOf { (it.proteinGrams ?: 0f).toDouble() }.toFloat()
-    val fat = items.sumOf { (it.fatGrams ?: 0f).toDouble() }.toFloat()
-    val duration = items.maxOfOrNull { it.absorptionMinutes } ?: JournalMealShape.MIXED.durationMinutes
-    return if (foodMacrosEnabled) {
-        stringResource(
-            R.string.journal_food_macro_summary,
-            formatFloatForEditor(carbs),
-            formatFloatForEditor(protein),
-            formatFloatForEditor(fat),
-            duration
-        )
-    } else {
-        stringResource(
-            R.string.journal_food_carb_summary,
-            formatFloatForEditor(carbs),
-            duration
-        )
-    }
-}
-
-@Composable
-private fun foodItemSummary(item: JournalDraftFoodItem, foodMacrosEnabled: Boolean): String {
-    return if (foodMacrosEnabled) {
-        stringResource(
-            R.string.journal_food_macro_summary,
-            formatFloatForEditor(item.carbsGrams),
-            formatFloatForEditor(item.proteinGrams ?: 0f),
-            formatFloatForEditor(item.fatGrams ?: 0f),
-            item.absorptionMinutes
-        )
-    } else {
-        stringResource(
-            R.string.journal_food_carb_summary,
-            formatFloatForEditor(item.carbsGrams),
-            item.absorptionMinutes
-        )
-    }
-}
-
-@Composable
-private fun JournalFoodPill(
-    food: JournalFood,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    val color = Color(food.accentColor)
-    Surface(
-        onClick = onClick,
-        color = if (selected) color.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceContainerHigh,
-        shape = RoundedCornerShape(18.dp)
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(10.dp)
-                    .background(color, CircleShape)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Column(modifier = Modifier.widthIn(max = 180.dp)) {
-                Text(
-                    text = food.displayName,
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = stringResource(
-                        R.string.journal_food_macro_summary,
-                        formatFloatForEditor(food.carbsGrams),
-                        formatFloatForEditor(food.proteinGrams ?: 0f),
-                        formatFloatForEditor(food.fatGrams ?: 0f),
-                        food.absorptionMinutes
-                    ),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun JournalMacroFields(
     proteinText: String,
     fatText: String,
@@ -2241,21 +1797,21 @@ private fun JournalMacroFields(
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         JournalStepperField(
             value = proteinText,
             onValueChange = onProteinChange,
             onStep = { delta -> onProteinChange(adjustDecimalDraft(proteinText, delta, step = 5f)) },
             label = stringResource(R.string.journal_food_protein),
-            suffix = "g"
+            suffix = stringResource(R.string.unit_carbs_short)
         )
         JournalStepperField(
             value = fatText,
             onValueChange = onFatChange,
             onStep = { delta -> onFatChange(adjustDecimalDraft(fatText, delta, step = 5f)) },
             label = stringResource(R.string.journal_food_fat),
-            suffix = "g"
+            suffix = stringResource(R.string.unit_carbs_short)
         )
     }
 }
@@ -2270,7 +1826,7 @@ private fun JournalDoseMetric(label: String) {
             text = label,
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
         )
     }
 }
@@ -2312,49 +1868,6 @@ private fun calculateCoveredCarbsForInsulin(
     )
 }
 
-private fun activeInsulinRemainingUnitsAt(
-    entries: List<JournalEntry>,
-    presetsById: Map<Long, JournalInsulinPreset>,
-    atMillis: Long
-): Float {
-    if (entries.isEmpty()) return 0f
-    return entries.sumOf { entry ->
-        val preset = entry.insulinPresetId?.let(presetsById::get) ?: return@sumOf 0.0
-        if (entry.type != JournalEntryType.INSULIN || !preset.countsTowardIob) return@sumOf 0.0
-        val amount = entry.amount?.takeIf { it > 0f } ?: return@sumOf 0.0
-        val remaining = remainingCurveFraction(preset.curvePoints, entry.timestamp, atMillis)
-        (amount * remaining).toDouble()
-    }.toFloat()
-}
-
-private fun remainingCurveFraction(points: List<JournalCurvePoint>, doseTimestamp: Long, atMillis: Long): Float {
-    if (points.size < 2 || atMillis < doseTimestamp) return 0f
-    val elapsedMinutes = ((atMillis - doseTimestamp) / 60_000f).coerceAtLeast(0f)
-    val total = integrateCurveArea(points, points.last().minute.toFloat())
-    if (total <= 0.0001f) return 0f
-    val delivered = (integrateCurveArea(points, elapsedMinutes) / total).coerceIn(0f, 1f)
-    return (1f - delivered).coerceIn(0f, 1f)
-}
-
-private fun integrateCurveArea(points: List<JournalCurvePoint>, upToMinute: Float): Float {
-    if (points.size < 2 || upToMinute <= points.first().minute) return 0f
-    var area = 0f
-    for (index in 0 until points.lastIndex) {
-        val start = points[index]
-        val end = points[index + 1]
-        if (upToMinute <= start.minute) break
-        val segmentEndMinute = minOf(upToMinute, end.minute.toFloat())
-        val segmentWidth = segmentEndMinute - start.minute
-        if (segmentWidth <= 0f) continue
-        val fullWidth = (end.minute - start.minute).coerceAtLeast(1).toFloat()
-        val endFraction = ((segmentEndMinute - start.minute) / fullWidth).coerceIn(0f, 1f)
-        val segmentEndActivity = start.activity + ((end.activity - start.activity) * endFraction)
-        area += ((start.activity + segmentEndActivity) * 0.5f) * segmentWidth
-        if (upToMinute <= end.minute) break
-    }
-    return area
-}
-
 private fun formatInsulinDose(value: Float): String = formatFloatForEditor(value)
 
 private fun formatInsulinComponent(value: Float): String {
@@ -2381,13 +1894,14 @@ private fun JournalActionRow(
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         actions.forEach { action ->
             FilledTonalButton(
                 onClick = { onAction(action) },
                 modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(18.dp),
+                shapes = ButtonDefaults.shapes(shape = RoundedCornerShape(16.dp)),
+                contentPadding = ButtonDefaults.ContentPadding,
                 colors = ButtonDefaults.filledTonalButtonColors(
                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     contentColor = MaterialTheme.colorScheme.onSurface
@@ -2395,12 +1909,12 @@ private fun JournalActionRow(
             ) {
                 Icon(
                     imageVector = when (action) {
-                        JournalTrayAction.CALIBRATE -> Icons.Default.Bloodtype
-                        JournalTrayAction.INSULIN -> Icons.Default.Vaccines
-                        JournalTrayAction.CARBS -> Icons.Default.Restaurant
-                        JournalTrayAction.FINGERSTICK -> Icons.Default.Bloodtype
-                        JournalTrayAction.ACTIVITY -> Icons.Default.DirectionsRun
-                        JournalTrayAction.NOTE -> Icons.AutoMirrored.Filled.Label
+                        JournalTrayAction.CALIBRATE -> Symbols.BloodtypeFilled
+                        JournalTrayAction.INSULIN -> Symbols.VaccinesFilled
+                        JournalTrayAction.CARBS -> Symbols.RestaurantFilled
+                        JournalTrayAction.FINGERSTICK -> Symbols.BloodtypeFilled
+                        JournalTrayAction.ACTIVITY -> Symbols.DirectionsRunFilled
+                        JournalTrayAction.NOTE -> Symbols.LabelFilled
                     },
                     contentDescription = null,
                     modifier = Modifier.size(18.dp)
@@ -2429,8 +1943,9 @@ private fun JournalTypeSelector(
 ) {
     val selectedContentColor = MaterialTheme.colorScheme.onSurface
     val selectedContainerBase = MaterialTheme.colorScheme.surfaceContainerHigh
+    val menuOrder by JournalActionOrderStore.order.collectAsStateWithLifecycle()
     ConnectedButtonGroup(
-        options = JournalEntryType.entries,
+        options = JournalActionOrder.sheetOrder(menuOrder),
         selectedOption = selectedType,
         onOptionSelected = onTypeSelected,
         label = { _ -> },
@@ -2446,55 +1961,186 @@ private fun JournalTypeSelector(
     )
 }
 
+/** Free text follows the same rounded, tonal treatment as the sheet's other inputs. */
+@Composable
+private fun JournalTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    modifier: Modifier = Modifier,
+    singleLine: Boolean = false,
+    maxLines: Int = if (singleLine) 1 else Int.MAX_VALUE
+) {
+    TextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        modifier = modifier.fillMaxWidth(),
+        singleLine = singleLine,
+        maxLines = maxLines,
+        textStyle = MaterialTheme.typography.bodyLarge,
+        shape = RoundedCornerShape(20.dp),
+        colors = TextFieldDefaults.colors(
+            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+            focusedIndicatorColor = Color.Transparent,
+            unfocusedIndicatorColor = Color.Transparent,
+            disabledIndicatorColor = Color.Transparent,
+            errorIndicatorColor = Color.Transparent
+        )
+    )
+}
+
 @Composable
 private fun JournalIntensitySelector(
     selectedIntensity: JournalIntensity?,
     onIntensitySelected: (JournalIntensity) -> Unit
 ) {
-    FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        JournalIntensity.entries.forEach { intensity ->
-            FilterChip(
-                selected = selectedIntensity == intensity,
-                onClick = { onIntensitySelected(intensity) },
-                label = { Text(text = stringResource(intensity.labelRes())) }
-            )
+    val labels = JournalIntensity.entries.associateWith { stringResource(it.labelRes()) }
+    ConnectedButtonGroup(
+        options = JournalIntensity.entries.toList(),
+        selectedOption = selectedIntensity,
+        onOptionSelected = onIntensitySelected,
+        label = { },
+        labelText = { labels[it].orEmpty() },
+        modifier = Modifier.fillMaxWidth(),
+        itemHeight = 44.dp,
+        selectedContainerColor = journalTypeSelectedContainerColor(
+            JournalEntryType.ACTIVITY,
+            MaterialTheme.colorScheme.surfaceContainerHigh
+        ),
+        selectedContentColor = MaterialTheme.colorScheme.onSurface,
+        unselectedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.78f),
+        unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+}
+
+@Composable
+private fun JournalInsulinPresetSelector(
+    presets: List<JournalInsulinPreset>,
+    selectedPresetId: Long?,
+    onPresetSelected: (JournalInsulinPreset) -> Unit
+) {
+    if (presets.size == 2) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            presets.forEach { preset ->
+                JournalPresetPill(
+                    modifier = Modifier.weight(1f),
+                    preset = preset,
+                    selected = selectedPresetId == preset.id,
+                    onClick = { onPresetSelected(preset) }
+                )
+            }
+        }
+    } else {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            presets.forEach { preset ->
+                JournalPresetPill(
+                    preset = preset,
+                    selected = selectedPresetId == preset.id,
+                    onClick = { onPresetSelected(preset) }
+                )
+            }
         }
     }
 }
 
 @Composable
 private fun JournalPresetPill(
+    modifier: Modifier = Modifier,
     preset: JournalInsulinPreset,
     selected: Boolean,
     onClick: () -> Unit
 ) {
-    Surface(
-        onClick = onClick,
-        color = if (selected) {
-            Color(preset.accentColor).copy(alpha = 0.18f)
+    val accent = Color(preset.accentColor)
+    val containerColor by animateColorAsState(
+        targetValue = if (selected) {
+            accent.copy(alpha = 0.30f)
         } else {
             MaterialTheme.colorScheme.surfaceContainerHigh
         },
-        shape = RoundedCornerShape(18.dp)
+        animationSpec = tween(durationMillis = 180),
+        label = "journalPresetContainer"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (selected) accent.copy(alpha = 0.9f) else Color.Transparent,
+        animationSpec = tween(durationMillis = 180),
+        label = "journalPresetBorder"
+    )
+    val indicatorColor by animateColorAsState(
+        targetValue = if (selected) accent else accent.copy(alpha = 0.18f),
+        animationSpec = tween(durationMillis = 180),
+        label = "journalPresetIndicator"
+    )
+    val tonalElevation by animateDpAsState(
+        targetValue = if (selected) 2.dp else 0.dp,
+        animationSpec = tween(durationMillis = 180),
+        label = "journalPresetElevation"
+    )
+    Surface(
+        modifier = modifier,
+        onClick = onClick,
+        color = containerColor,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, borderColor),
+        tonalElevation = tonalElevation
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                modifier = Modifier
-                    .size(10.dp)
-                    .background(Color(preset.accentColor), CircleShape)
-            )
+            Surface(
+                modifier = Modifier.size(20.dp),
+                shape = CircleShape,
+                color = indicatorColor
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    AnimatedContent(
+                        targetState = selected,
+                        transitionSpec = {
+                            fadeIn(animationSpec = tween(durationMillis = 140))
+                                .togetherWith(fadeOut(animationSpec = tween(durationMillis = 90)))
+                        },
+                        label = "journalPresetIndicatorContent"
+                    ) { isSelected ->
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Symbols.CheckFilled,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .background(accent, CircleShape)
+                            )
+                        }
+                    }
+                }
+            }
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = preset.displayName,
-                style = MaterialTheme.typography.labelLarge,
+                text = journalPresetButtonLabel(
+                    preset,
+                    stringResource(R.string.journal_preset_rapid_generic),
+                    stringResource(R.string.journal_preset_long_generic),
+                    seededGenericPresetNames(LocalContext.current)
+                ),
+                style = MaterialTheme.typography.titleMediumEmphasized,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
         }
     }
@@ -2514,73 +2160,98 @@ fun JournalInlineChip(
         ?: insulinPreset?.let { Color(it.accentColor) }
         ?: journalTypeColor(entry.type)
     val chipContent = journalInlineChipContent(entry, insulinPreset, food, unit, expanded)
-    Surface(
-        modifier = modifier.widthIn(max = if (expanded) 320.dp else 180.dp),
-        onClick = onClick,
-        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.94f),
-        shape = RoundedCornerShape(if (expanded) 18.dp else 14.dp)
+    val inheritedMinimumInteractiveSize = LocalMinimumInteractiveComponentSize.current
+    CompositionLocalProvider(
+        LocalMinimumInteractiveComponentSize provides if (expanded) {
+            inheritedMinimumInteractiveSize
+        } else {
+            // Compact ledger chips keep their visual bounds for flow measurement. Compose's
+            // pointer hit expansion still supplies the platform minimum touch target without
+            // inserting invisible vertical space between wrapped chip lines.
+            Dp.Unspecified
+        }
     ) {
-        Row(
-            modifier = Modifier.padding(
-                horizontal = if (expanded) 11.dp else 10.dp,
-                vertical = if (expanded) 9.dp else 7.dp
-            ),
-            verticalAlignment = if (expanded) Alignment.Top else Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(if (expanded) 10.dp else 8.dp)
+        // ui-guardrails: allow-begin offgrid_spacing, offscale_radius - journal chip metrics as tuned in #572; the chart's chip layout measures them
+        Surface(
+            modifier = modifier.widthIn(max = if (expanded) 320.dp else 180.dp),
+            onClick = onClick,
+            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.94f),
+            shape = RoundedCornerShape(if (expanded) 18.dp else 14.dp)
         ) {
-            Icon(
-                imageVector = journalTypeIcon(entry.type),
-                contentDescription = null,
-                tint = tint,
-                modifier = Modifier
-                    .padding(top = if (expanded) 2.dp else 0.dp)
-                    .size(if (expanded) 18.dp else 14.dp)
-            )
-            if (expanded) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
+            Row(
+                modifier = Modifier.padding(
+                    horizontal = if (expanded) 11.dp else 10.dp,
+                    vertical = if (expanded) 9.dp else 7.dp
+                ),
+                verticalAlignment = if (expanded) Alignment.Top else Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(if (expanded) 10.dp else 8.dp)
+            ) {
+                Icon(
+                    imageVector = journalTypeIcon(entry.type),
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier
+                        .padding(top = if (expanded) 2.dp else 0.dp)
+                        .size(if (expanded) 18.dp else 14.dp)
+                )
+                if (expanded) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = chipContent.label,
+                            style = if (chipContent.value == null) MaterialTheme.typography.labelLargeEmphasized else MaterialTheme.typography.labelLarge,
+                            color = if (chipContent.value == null) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 2,
+                            softWrap = true,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        chipContent.value?.let { value ->
+                            Text(
+                                text = value,
+                                style = MaterialTheme.typography.titleSmallEmphasized.copy(fontFeatureSettings = "tnum"),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        chipContent.detail?.let { detail ->
+                            Text(
+                                text = detail,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                } else {
                     Text(
                         text = chipContent.label,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (chipContent.value == null) {
-                            MaterialTheme.colorScheme.onSurface
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        fontWeight = if (chipContent.value == null) FontWeight.SemiBold else FontWeight.Medium,
-                        maxLines = 2,
-                        softWrap = true,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    chipContent.value?.let { value ->
-                        Text(
-                            text = value,
-                            style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
-                            color = MaterialTheme.colorScheme.onSurface,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    chipContent.detail?.let { detail ->
-                        Text(
-                            text = detail,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
                 }
-            } else {
-                Text(
-                    text = chipContent.label,
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                (entry.originSource ?: entry.source).presentation()?.let { source ->
+                    // Where the number came from, in the colour of secondary text so it never
+                    // competes with the amount. For mirrored rows this is the sender's
+                    // authoritative origin; the ingress transport remains beside the time.
+                    Icon(
+                        imageVector = source.icon,
+                        contentDescription = stringResource(source.labelRes),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .padding(top = if (expanded) 3.dp else 0.dp)
+                            .size(if (expanded) 14.dp else 12.dp)
+                    )
+                // ui-guardrails: allow-end
+                }
             }
         }
     }
@@ -2606,7 +2277,7 @@ private fun journalInlineChipContent(
     }
     return when (entry.type) {
         JournalEntryType.INSULIN -> {
-            val amount = entry.amount?.let { "${formatFloatForEditor(it)} U" }
+            val amount = entry.amount?.let { Applic.app.getString(R.string.unit_insulin_value, formatFloatForEditor(it)) }
             val label = insulinPreset?.displayName.cleanJournalChipText()
                 ?: entry.title.cleanJournalChipText()
                 ?: journalMarkerDetail(entry, insulinPreset, unit)
@@ -2617,7 +2288,7 @@ private fun journalInlineChipContent(
         }
 
         JournalEntryType.CARBS -> {
-            val amount = entry.amount?.let { "${formatFloatForEditor(it)} g" }
+            val amount = entry.amount?.let { Applic.app.getString(R.string.unit_carbs_value, formatFloatForEditor(it)) }
             val label = food?.displayName.cleanJournalChipText()
                 ?: entry.title.cleanJournalChipText()
                     ?.takeUnless(::isGenericCarbsChipTitle)
@@ -2671,6 +2342,13 @@ private fun journalInlineChipContent(
                     ?.takeUnless { it == label }
             )
         }
+
+        JournalEntryType.TEMP_BASAL -> {
+            JournalInlineChipContent(
+                label = entry.amount?.let { Applic.app.getString(R.string.journal_rate_units_per_hour, formatFloatForEditor(it)) } ?: entry.title,
+                detail = entry.durationMinutes?.let { Applic.app.getString(R.string.minutes_short_format, it) }
+            )
+        }
     }
 }
 
@@ -2694,6 +2372,7 @@ private fun JournalEntryChip(
     onClick: () -> Unit
 ) {
     val tint = insulinPreset?.let { Color(it.accentColor) } ?: journalTypeColor(entry.type)
+    // ui-guardrails: allow-begin offgrid_spacing, offscale_radius - journal chip metrics as tuned in #572; the chart's chip layout measures them
     Surface(
         onClick = onClick,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -2721,8 +2400,13 @@ private fun JournalEntryChip(
             }
             Spacer(modifier = Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
+                // ui-guardrails: allow-end
                 Text(
-                    text = entry.title,
+                    text = if (entry.type == JournalEntryType.INSULIN) {
+                        insulinPreset?.displayName ?: entry.title
+                    } else {
+                        entry.title
+                    },
                     style = MaterialTheme.typography.titleSmall,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -2736,6 +2420,15 @@ private fun JournalEntryChip(
                 )
             }
             Spacer(modifier = Modifier.width(8.dp))
+            entry.source.presentation()?.let { source ->
+                Icon(
+                    imageVector = source.icon,
+                    contentDescription = stringResource(source.labelRes),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+            }
             Text(
                 text = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(entry.timestamp)),
                 style = MaterialTheme.typography.labelMedium,
@@ -2747,42 +2440,421 @@ private fun JournalEntryChip(
 }
 
 @Composable
-private fun JournalMetaCard(
-    modifier: Modifier = Modifier,
-    icon: ImageVector,
-    title: String,
-    value: String,
-    onClick: () -> Unit
+private fun JournalDateTimeCard(
+    date: String,
+    time: String,
+    onDateClick: () -> Unit,
+    onTimeClick: () -> Unit,
+    onTimeLongClick: () -> Unit
 ) {
     Surface(
-        modifier = modifier,
-        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        shape = RoundedCornerShape(18.dp)
+        shape = RoundedCornerShape(16.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 14.dp),
+                .heightIn(min = 56.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary
+            JournalDateTimeSegment(
+                modifier = Modifier.weight(1f),
+                icon = Symbols.EventFilled,
+                contentDescription = stringResource(R.string.date),
+                value = date,
+                onClick = onDateClick
             )
-            Spacer(modifier = Modifier.width(10.dp))
-            Column {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+            Box(
+                modifier = Modifier
+                    .width(1.dp)
+                    .height(32.dp)
+                    .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+            )
+            JournalDateTimeSegment(
+                modifier = Modifier.weight(1f),
+                icon = Symbols.AccessTimeFilled,
+                contentDescription = stringResource(R.string.time),
+                value = time,
+                onClick = onTimeClick,
+                onLongClick = onTimeLongClick,
+                onLongClickLabel = stringResource(R.string.journal_quickadd_always_now_title)
+            )
+        }
+    }
+}
+
+@Composable
+private fun JournalDateTimeSegment(
+    modifier: Modifier,
+    icon: ImageVector,
+    contentDescription: String,
+    value: String,
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
+    onLongClickLabel: String? = null
+) {
+    val haptics = LocalHapticFeedback.current
+    Row(
+        modifier = modifier
+            .heightIn(min = 56.dp)
+            .semantics(mergeDescendants = true) {
+                this.contentDescription = "$contentDescription, $value"
+                role = Role.Button
+            }
+            .combinedClickable(
+                onClick = onClick,
+                onLongClickLabel = onLongClickLabel,
+                onLongClick = onLongClick?.let { longClick ->
+                    {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        longClick()
+                    }
+                }
+            )
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyLarge,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/**
+ * One preset: the selected insulin's window. Two: each window sits under its own pill (same
+ * 8dp split as the pill row) and the card shows one curve at a time, switching between them.
+ */
+@Composable
+private fun JournalInsulinWindowCard(
+    presets: List<JournalInsulinPreset>
+) {
+    var openPresetId by remember { mutableStateOf<Long?>(null) }
+    val paired = presets.size > 1
+    val openPreset = when {
+        openPresetId == null -> null
+        // A lone window follows the selected preset; the open state carries over.
+        !paired -> presets.first()
+        else -> presets.firstOrNull { it.id == openPresetId }
+    }
+    val expanded = openPreset != null
+    val cardColor by animateColorAsState(
+        targetValue = MaterialTheme.colorScheme.surfaceContainerHigh.copy(
+            alpha = if (expanded) 1f else 0f
+        ),
+        animationSpec = tween(durationMillis = 180),
+        label = "journalInsulinWindowCard"
+    )
+
+    Surface(
+        modifier = Modifier
+            .animateContentSize(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    // Collapsing is a dismissal; it settles a touch quicker than opening.
+                    stiffness = if (expanded) Spring.StiffnessMediumLow else Spring.StiffnessMedium
                 )
+            )
+            .then(
+                if (expanded || paired) Modifier.fillMaxWidth() else Modifier.wrapContentWidth()
+            ),
+        color = cardColor,
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Column {
+            // The headers' 12dp padding puts each range where its pill's name starts
+            // (12 + 20 + 8 = 40), for both halves of the 8dp-split pill row.
+            Row(
+                modifier = if (expanded || paired) Modifier.fillMaxWidth() else Modifier,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                presets.forEach { preset ->
+                    JournalInsulinWindowHeader(
+                        preset = preset,
+                        showing = openPreset?.id == preset.id,
+                        expanded = expanded,
+                        modifier = if (paired) Modifier.weight(1f) else Modifier,
+                        onClick = {
+                            openPresetId = if (openPreset?.id == preset.id) null else preset.id
+                        }
+                    )
+                }
+            }
+            if (openPreset != null) {
+                AnimatedContent(
+                    targetState = openPreset,
+                    transitionSpec = {
+                        fadeIn(animationSpec = tween(durationMillis = 220))
+                            .togetherWith(fadeOut(animationSpec = tween(durationMillis = 140)))
+                    },
+                    contentKey = { it.id },
+                    label = "journalInsulinWindowChart"
+                ) { visiblePreset ->
+                    JournalInsulinActivityCurve(
+                        points = visiblePreset.curvePoints,
+                        durationMinutes = visiblePreset.durationMinutes,
+                        color = Color(visiblePreset.accentColor),
+                        contentDescription = journalInsulinWindowDescription(visiblePreset),
+                        // Keeps the chart off the header tabs.
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun JournalInsulinWindowHeader(
+    preset: JournalInsulinPreset,
+    showing: Boolean,
+    expanded: Boolean,
+    modifier: Modifier,
+    onClick: () -> Unit
+) {
+    val accent by animateColorAsState(
+        targetValue = Color(preset.accentColor),
+        animationSpec = tween(durationMillis = 220),
+        label = "journalInsulinWindowAccent"
+    )
+    // Compact under the pills, full 48dp header once the card is open; the spring grows it
+    // with the card instead of snapping.
+    val height by animateDpAsState(
+        targetValue = if (expanded) 48.dp else 32.dp,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = if (expanded) Spring.StiffnessMediumLow else Spring.StiffnessMedium
+        ),
+        label = "journalInsulinWindowHeaderHeight"
+    )
+    val containerColor by animateColorAsState(
+        targetValue = Color(preset.accentColor).copy(alpha = if (showing) 0.16f else 0f),
+        animationSpec = tween(durationMillis = 180),
+        label = "journalInsulinWindowHeader"
+    )
+    val infoTint by animateColorAsState(
+        // At rest the range is the content; the icon only has to be findable.
+        targetValue = if (showing) accent else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
+        animationSpec = tween(durationMillis = 180),
+        label = "journalInsulinWindowInfo"
+    )
+    val onset = formatJournalWindowEndpoint(preset.onsetMinutes)
+    val duration = formatJournalWindowEndpoint(preset.durationMinutes)
+    val summary = "$onset – $duration"
+    val windowDescription = journalInsulinWindowDescription(preset)
+    val summaryStyle = MaterialTheme.typography.labelLarge
+
+    Row(
+        // Compose expands the compact row's pointer hit area to the platform minimum. The
+        // 16dp corners match the card's, so the open header reads as its tab.
+        modifier = modifier
+            .height(height)
+            .clip(RoundedCornerShape(16.dp))
+            .background(containerColor)
+            .semantics(mergeDescendants = true) {
+                this.contentDescription = windowDescription
+                role = Role.Button
+                selected = showing
+            }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = Symbols.ScheduleFilled,
+            contentDescription = null,
+            tint = accent,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        AnimatedContent(
+            targetState = summary,
+            transitionSpec = {
+                fadeIn(animationSpec = tween(durationMillis = 220))
+                    .togetherWith(fadeOut(animationSpec = tween(durationMillis = 120)))
+            },
+            label = "journalInsulinWindowSummary",
+            modifier = Modifier.weight(1f, fill = false)
+        ) { value ->
+            // Half a narrow phone can be a few dp short of "21 min – 330 min"; the label
+            // gives up a little size rather than its tail.
+            Text(
+                text = value,
+                style = summaryStyle,
+                autoSize = TextAutoSize.StepBased(
+                    minFontSize = 11.sp,
+                    maxFontSize = summaryStyle.fontSize,
+                    stepSize = 0.25.sp
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Icon(
+            imageVector = Symbols.InfoFilled,
+            contentDescription = null,
+            tint = infoTint,
+            modifier = Modifier.size(16.dp)
+        )
+    }
+}
+
+/** Spoken label for one insulin's window; with two side by side, the range alone is ambiguous. */
+@Composable
+private fun journalInsulinWindowDescription(preset: JournalInsulinPreset): String {
+    val window = stringResource(
+        R.string.journal_active_window,
+        stringResource(R.string.minutes_short_format, preset.onsetMinutes),
+        stringResource(R.string.minutes_short_format, preset.durationMinutes)
+    )
+    return "${preset.displayName}, $window"
+}
+
+@Composable
+private fun formatJournalWindowEndpoint(minutes: Int): String {
+    val safeMinutes = minutes.coerceAtLeast(0)
+    if (safeMinutes < 720) {
+        return stringResource(R.string.minutes_short_format, safeMinutes)
+    }
+    return formatJournalWindowAxisTime(safeMinutes)
+}
+
+@Composable
+private fun formatJournalWindowAxisTime(minutes: Int): String {
+    val safeMinutes = minutes.coerceAtLeast(0)
+    if (safeMinutes == 0) return "0"
+    if (safeMinutes < 120) {
+        return stringResource(R.string.minutes_short_format, safeMinutes)
+    }
+    val hours = safeMinutes / 60
+    val remainingMinutes = safeMinutes % 60
+    return if (remainingMinutes == 0) {
+        stringResource(R.string.stats_duration_hours, hours)
+    } else {
+        stringResource(R.string.stats_duration_hours_minutes, hours, remainingMinutes)
+    }
+}
+
+@Composable
+private fun JournalInsulinActivityCurve(
+    points: List<JournalCurvePoint>,
+    durationMinutes: Int,
+    color: Color,
+    contentDescription: String,
+    modifier: Modifier = Modifier
+) {
+    val curvePoints = remember(points) {
+        points
+            .filter { it.minute >= 0 && it.activity.isFinite() }
+            .sortedBy { it.minute }
+    }
+    val guideColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+    val axisColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val xAxisMinutes = remember(durationMinutes) {
+        List(5) { index -> ((durationMinutes.coerceAtLeast(1) * index) / 4f).roundToInt() }
+    }
+
+    Column(
+        modifier = modifier
+            .semantics { this.contentDescription = contentDescription }
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(
+                modifier = Modifier
+                    .width(36.dp)
+                    .height(96.dp),
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("100%", style = MaterialTheme.typography.labelSmall, color = axisColor)
+                Text("50%", style = MaterialTheme.typography.labelSmall, color = axisColor)
+                Text("0%", style = MaterialTheme.typography.labelSmall, color = axisColor)
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Canvas(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(96.dp)
+            ) {
+                if (curvePoints.size < 2) return@Canvas
+                val maxMinute = maxOf(durationMinutes, curvePoints.last().minute, 1).toFloat()
+                val top = 4.dp.toPx()
+                val baseline = size.height - 4.dp.toPx()
+                val curveHeight = (baseline - top).coerceAtLeast(1f)
+
+                repeat(3) { index ->
+                    val y = baseline - ((curveHeight / 2f) * index)
+                    drawLine(
+                        color = guideColor,
+                        start = androidx.compose.ui.geometry.Offset(0f, y),
+                        end = androidx.compose.ui.geometry.Offset(size.width, y),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                }
+                repeat(5) { index ->
+                    val x = (size.width / 4f) * index
+                    drawLine(
+                        color = guideColor.copy(alpha = 0.6f),
+                        start = androidx.compose.ui.geometry.Offset(x, top),
+                        end = androidx.compose.ui.geometry.Offset(x, baseline),
+                        strokeWidth = 1.dp.toPx()
+                    )
+                }
+
+                val curvePath = Path()
+                val fillPath = Path()
+                curvePoints.forEachIndexed { index, point ->
+                    val x = (point.minute / maxMinute) * size.width
+                    val y = baseline - (point.activity.coerceIn(0f, 1f) * curveHeight)
+                    if (index == 0) {
+                        curvePath.moveTo(x, y)
+                        fillPath.moveTo(x, baseline)
+                        fillPath.lineTo(x, y)
+                    } else {
+                        curvePath.lineTo(x, y)
+                        fillPath.lineTo(x, y)
+                    }
+                }
+                fillPath.lineTo(size.width, baseline)
+                fillPath.close()
+
+                drawPath(path = fillPath, color = color.copy(alpha = 0.14f))
+                drawPath(path = curvePath, color = color, style = Stroke(width = 2.dp.toPx()))
+                curvePoints.maxByOrNull { it.activity }?.let { peak ->
+                    drawCircle(
+                        color = color,
+                        radius = 4.dp.toPx(),
+                        center = androidx.compose.ui.geometry.Offset(
+                            x = (peak.minute / maxMinute) * size.width,
+                            y = baseline - (peak.activity.coerceIn(0f, 1f) * curveHeight)
+                        )
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 44.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            xAxisMinutes.forEach { minute ->
                 Text(
-                    text = value,
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    text = formatJournalWindowAxisTime(minute),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = axisColor
                 )
             }
         }
@@ -2790,58 +2862,60 @@ private fun JournalMetaCard(
 }
 
 @Composable
-private fun JournalStepperField(
+internal fun JournalStepperField(
     value: String,
     onValueChange: (String) -> Unit,
     onStep: (Int) -> Unit,
     label: String,
     suffix: String?,
     keyboardType: KeyboardType = KeyboardType.Decimal,
-    prominent: Boolean = false
+    prominent: Boolean = false,
+    /** Shown dim in an empty prominent field, in place of 0. */
+    placeholder: String? = null,
+    /** A word under a prominent field's value, saying where the value came from. */
+    caption: String = "",
+    showCaption: Boolean = false
 ) {
     val haptics = LocalHapticFeedback.current
     val stepWithFeedback: (Int) -> Unit = { delta ->
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         onStep(delta)
     }
+    val field = rememberSelectAllOnFocusField(value)
     Surface(
         color = if (prominent) {
             MaterialTheme.colorScheme.surfaceContainerHigh
         } else {
             MaterialTheme.colorScheme.surfaceContainerLow
         },
-        shape = RoundedCornerShape(if (prominent) 28.dp else 22.dp)
+        shape = RoundedCornerShape(if (prominent) 28.dp else 20.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(
-                    horizontal = if (prominent) 10.dp else 12.dp,
-                    vertical = if (prominent) 9.dp else 12.dp
+                    horizontal = if (prominent) 12.dp else 12.dp,
+                    vertical = if (prominent) 8.dp else 12.dp
                 ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            FilledTonalIconButton(
-                onClick = { stepWithFeedback(-1) },
-                modifier = if (prominent) Modifier.size(56.dp) else Modifier,
-                shape = RoundedCornerShape(if (prominent) 18.dp else 14.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Remove,
-                    contentDescription = null
-                )
-            }
+            JournalStepButton(
+                icon = Symbols.RemoveFilled,
+                description = stringResource(R.string.outbound_api_decrease_value),
+                prominent = prominent,
+                onStep = { stepWithFeedback(-1) }
+            )
             if (prominent) {
                 BasicTextField(
-                    value = value,
-                    onValueChange = onValueChange,
+                    value = field.value,
+                    onValueChange = { field.onValueChange(it, onValueChange) },
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 64.dp),
-                    textStyle = MaterialTheme.typography.displaySmall.copy(
+                        .heightIn(min = 64.dp)
+                        .onFocusChanged(field::onFocusChanged),
+                    textStyle = MaterialTheme.typography.displaySmallEmphasized.copy(
                         color = MaterialTheme.colorScheme.onSurface,
-                        fontWeight = FontWeight.SemiBold,
                         textAlign = TextAlign.Center
                     ),
                     singleLine = true,
@@ -2852,29 +2926,45 @@ private fun JournalStepperField(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
                         ) {
-                            Box(
+                            Column(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .padding(horizontal = 6.dp),
-                                contentAlignment = Alignment.Center
+                                    .padding(horizontal = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                if (value.isEmpty()) {
-                                    Text(
-                                        text = "0",
-                                        style = MaterialTheme.typography.displaySmall.copy(
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                                            fontWeight = FontWeight.SemiBold,
-                                            textAlign = TextAlign.Center
+                                Box(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (value.isEmpty()) {
+                                        Text(
+                                            text = placeholder ?: "0",
+                                            style = MaterialTheme.typography.displaySmallEmphasized.copy(
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                                                textAlign = TextAlign.Center
+                                            )
                                         )
+                                    }
+                                    innerTextField()
+                                }
+                                AnimatedVisibility(
+                                    visible = showCaption,
+                                    enter = fadeIn(ExpressiveMotion.defaultEffects()) + expandVertically(),
+                                    exit = fadeOut(ExpressiveMotion.fastEffects()) + shrinkVertically()
+                                ) {
+                                    Text(
+                                        text = caption,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                innerTextField()
                             }
                             suffix?.let {
                                 Text(
                                     text = it,
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.titleLargeEmphasized,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
@@ -2890,14 +2980,14 @@ private fun JournalStepperField(
                     shape = RoundedCornerShape(16.dp)
                 ) {
                     BasicTextField(
-                        value = value,
-                        onValueChange = onValueChange,
+                        value = field.value,
+                        onValueChange = { field.onValueChange(it, onValueChange) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                        textStyle = MaterialTheme.typography.titleLarge.copy(
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                            .onFocusChanged(field::onFocusChanged),
+                        textStyle = MaterialTheme.typography.titleLargeEmphasized.copy(
                             color = MaterialTheme.colorScheme.onSurface,
-                            fontWeight = FontWeight.SemiBold,
                             textAlign = TextAlign.Center
                         ),
                         singleLine = true,
@@ -2927,9 +3017,8 @@ private fun JournalStepperField(
                                         if (value.isBlank()) {
                                             Text(
                                                 text = "0",
-                                                style = MaterialTheme.typography.titleLarge.copy(
+                                                style = MaterialTheme.typography.titleLargeEmphasized.copy(
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.42f),
-                                                    fontWeight = FontWeight.SemiBold,
                                                     textAlign = TextAlign.Center
                                                 )
                                             )
@@ -2950,19 +3039,82 @@ private fun JournalStepperField(
                     )
                 }
             }
-            FilledTonalIconButton(
-                onClick = { stepWithFeedback(1) },
-                modifier = if (prominent) Modifier.size(56.dp) else Modifier,
-                shape = RoundedCornerShape(if (prominent) 18.dp else 14.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Add,
-                    contentDescription = null
-                )
-            }
+            JournalStepButton(
+                icon = Symbols.AddFilled,
+                description = stringResource(R.string.outbound_api_increase_value),
+                prominent = prominent,
+                onStep = { stepWithFeedback(1) }
+            )
         }
     }
 }
+
+/**
+ * A stepper button. Tapping steps once; holding steps on its own, quicker the longer it is held.
+ * Holding is the button's own gesture here, so the usual long-press tooltip stays out of it.
+ */
+@Composable
+private fun JournalStepButton(
+    icon: ImageVector,
+    description: String,
+    prominent: Boolean,
+    onStep: () -> Unit
+) {
+    val step by rememberUpdatedState(onStep)
+    val interactionSource = remember { MutableInteractionSource() }
+    // Lifting the finger still reports a click, which must not add one more to a hold.
+    val holdStepped = remember { booleanArrayOf(false) }
+    LaunchedEffect(interactionSource) {
+        var hold: Job? = null
+        interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is PressInteraction.Press -> {
+                    holdStepped[0] = false
+                    hold?.cancel()
+                    hold = launch {
+                        delay(JOURNAL_STEP_HOLD_MILLIS)
+                        var repeats = 0
+                        while (true) {
+                            holdStepped[0] = true
+                            step()
+                            delay(journalStepRepeatMillis(repeats++))
+                        }
+                    }
+                }
+                is PressInteraction.Release -> hold?.cancel()
+                is PressInteraction.Cancel -> {
+                    hold?.cancel()
+                    holdStepped[0] = false
+                }
+            }
+        }
+    }
+    IconButtonTooltip(description, showOnLongPress = false) {
+        FilledTonalIconButton(
+            onClick = {
+                if (holdStepped[0]) holdStepped[0] = false else step()
+            },
+            modifier = if (prominent) Modifier.size(56.dp) else Modifier,
+            shapes = IconButtonDefaults.shapes(shape = RoundedCornerShape(if (prominent) 16.dp else 12.dp)),
+            interactionSource = interactionSource
+        ) {
+            Icon(imageVector = icon, contentDescription = description)
+        }
+    }
+}
+
+private const val JOURNAL_STEP_HOLD_MILLIS = 400L
+private const val JOURNAL_STEP_SLOWEST_MILLIS = 180L
+private const val JOURNAL_STEP_FASTEST_MILLIS = 60L
+private const val JOURNAL_STEP_RAMP_MILLIS = 10L
+
+/** Slow enough at first to stop on the value next door, then about 16 steps a second. */
+private fun journalStepRepeatMillis(repeats: Int): Long =
+    (JOURNAL_STEP_SLOWEST_MILLIS - repeats * JOURNAL_STEP_RAMP_MILLIS)
+        .coerceAtLeast(JOURNAL_STEP_FASTEST_MILLIS)
+
+/** The dashboard hint is about now; a dose dated further away than this isn't what it computed. */
+private const val JOURNAL_HINT_MAX_AGE_MILLIS = 15L * 60 * 1000
 
 private fun describeJournalEntry(
     entry: JournalEntry,
@@ -2979,7 +3131,7 @@ private fun describeJournalEntry(
                     Applic.app.getString(R.string.minutes_short_format, it.durationMinutes)
                 )
             }
-            listOfNotNull("$amount U".takeIf { amount.isNotBlank() }, window, entry.note).joinToString(" · ")
+            listOfNotNull(Applic.app.getString(R.string.unit_insulin_value, amount).takeIf { amount.isNotBlank() }, window, entry.note).joinToString(" · ")
         }
 
         JournalEntryType.CARBS -> {
@@ -2993,7 +3145,7 @@ private fun describeJournalEntry(
             val fat = entry.fatGrams?.takeIf { it > 0f }?.let {
                 Applic.app.getString(R.string.journal_food_fat_short, formatFloatForEditor(it))
             }
-            listOfNotNull("$amount g".takeIf { amount.isNotBlank() }, protein, fat, curve, entry.note)
+            listOfNotNull(amount.takeIf { it.isNotBlank() }?.let { Applic.app.getString(R.string.unit_carbs_value, it) }, protein, fat, curve, entry.note)
                 .joinToString(" · ")
         }
 
@@ -3015,6 +3167,13 @@ private fun describeJournalEntry(
         JournalEntryType.NOTE -> {
             entry.note ?: entry.title
         }
+
+        JournalEntryType.TEMP_BASAL -> {
+            listOfNotNull(
+                entry.amount?.let { Applic.app.getString(R.string.journal_rate_units_per_hour, formatFloatForEditor(it)) },
+                entry.durationMinutes?.let { Applic.app.getString(R.string.minutes_short_format, it) }
+            ).joinToString(" · ")
+        }
     }
 }
 
@@ -3025,6 +3184,7 @@ private fun journalMarkerBadge(type: JournalEntryType): String {
         JournalEntryType.FINGERSTICK -> "B"
         JournalEntryType.ACTIVITY -> "A"
         JournalEntryType.NOTE -> "N"
+        JournalEntryType.TEMP_BASAL -> "T"
     }
 }
 
@@ -3034,14 +3194,8 @@ private fun journalMarkerDetail(
     unit: String
 ): String {
     return when (entry.type) {
-        JournalEntryType.INSULIN -> {
-            val amount = entry.amount?.let(::formatFloatForEditor).orEmpty()
-            "$amount U".trim()
-        }
-
-        JournalEntryType.CARBS -> {
-            val amount = entry.amount?.let(::formatFloatForEditor).orEmpty()
-            "$amount g".trim()
+        JournalEntryType.INSULIN, JournalEntryType.CARBS -> {
+            entry.amount?.let { journalMarkerAmountText(entry.type, it) }.orEmpty()
         }
 
         JournalEntryType.FINGERSTICK -> {
@@ -3055,7 +3209,18 @@ private fun journalMarkerDetail(
         JournalEntryType.NOTE -> {
             (entry.note ?: entry.title).take(10)
         }
+
+        JournalEntryType.TEMP_BASAL -> {
+            entry.amount?.let { Applic.app.getString(R.string.journal_rate_units_per_hour, formatFloatForEditor(it)) }.orEmpty()
+        }
     }
+}
+
+/** An insulin or carbs amount as its chart chip shows it, such as "2 U"; null for other types. */
+internal fun journalMarkerAmountText(type: JournalEntryType, amount: Float): String? = when (type) {
+    JournalEntryType.INSULIN -> Applic.app.getString(R.string.unit_insulin_value, formatFloatForEditor(amount))
+    JournalEntryType.CARBS -> Applic.app.getString(R.string.unit_carbs_value, formatFloatForEditor(amount))
+    else -> null
 }
 
 private fun formatGlucoseForEditor(glucoseMgDl: Float, unit: String): String {
@@ -3095,11 +3260,12 @@ private fun String.trimTrailingLabel(): String {
 
 private fun journalTypeIcon(type: JournalEntryType): ImageVector {
     return when (type) {
-        JournalEntryType.INSULIN -> Icons.Default.Vaccines
-        JournalEntryType.CARBS -> Icons.Default.Restaurant
-        JournalEntryType.FINGERSTICK -> Icons.Default.Bloodtype
-        JournalEntryType.ACTIVITY -> Icons.Default.DirectionsRun
-        JournalEntryType.NOTE -> Icons.AutoMirrored.Filled.Label
+        JournalEntryType.INSULIN -> Symbols.VaccinesFilled
+        JournalEntryType.CARBS -> Symbols.RestaurantFilled
+        JournalEntryType.FINGERSTICK -> Symbols.BloodtypeFilled
+        JournalEntryType.ACTIVITY -> Symbols.DirectionsRunFilled
+        JournalEntryType.NOTE -> Symbols.LabelFilled
+        JournalEntryType.TEMP_BASAL -> Symbols.VaccinesFilled
     }
 }
 
@@ -3110,6 +3276,7 @@ private fun JournalEntryType.labelRes(): Int {
         JournalEntryType.FINGERSTICK -> R.string.journal_type_fingerstick
         JournalEntryType.ACTIVITY -> R.string.journal_type_activity
         JournalEntryType.NOTE -> R.string.journal_type_note
+        JournalEntryType.TEMP_BASAL -> R.string.journal_type_temp_basal
     }
 }
 
@@ -3121,10 +3288,13 @@ private fun JournalIntensity.labelRes(): Int {
     }
 }
 
-private fun adjustDecimalDraft(value: String, direction: Int, step: Float): String {
-    val current = value.parseFloatOrNull() ?: 0f
-    val next = (current + (direction * step)).coerceAtLeast(0f)
-    return formatFloatForEditor(next)
+/** [start] is where an empty field begins: plus lands on it, minus one step below it. */
+private fun adjustDecimalDraft(value: String, direction: Int, step: Float, start: Float? = null): String {
+    val current = value.parseFloatOrNull()
+    if (current == null && start != null) {
+        return formatFloatForEditor(if (direction > 0) start else JournalAmountAssist.stepped(start, direction, step))
+    }
+    return formatFloatForEditor(JournalAmountAssist.stepped(current ?: 0f, direction, step))
 }
 
 private fun suggestedInsulinAmountForFraction(fraction: Float): String {
@@ -3152,4 +3322,42 @@ private fun mergeJournalTime(currentTimestamp: Long, selectedTime: Pair<Int, Int
         set(Calendar.SECOND, 0)
         set(Calendar.MILLISECOND, 0)
     }.timeInMillis
+}
+
+/**
+ * A number field's text, kept so that focusing the field selects all of it: a typed amount
+ * replaces the old one instead of landing beside it. The caller's text stays the source of
+ * truth; the steppers change it from outside.
+ */
+@Stable
+private class SelectAllOnFocusField(text: String) {
+    var value by mutableStateOf(TextFieldValue(text))
+        private set
+
+    // The tap that focuses the field places the cursor straight after; that must not undo it.
+    private var keepSelectionOnce = false
+
+    fun sync(text: String) {
+        if (text != value.text) value = TextFieldValue(text, TextRange(text.length))
+    }
+
+    fun onFocusChanged(state: FocusState) {
+        keepSelectionOnce = state.isFocused
+        if (state.isFocused) value = value.copy(selection = TextRange(0, value.text.length))
+    }
+
+    fun onValueChange(newValue: TextFieldValue, onTextChange: (String) -> Unit) {
+        val keepSelection = keepSelectionOnce && newValue.text == value.text
+        keepSelectionOnce = false
+        if (keepSelection) return
+        value = newValue
+        onTextChange(newValue.text)
+    }
+}
+
+@Composable
+private fun rememberSelectAllOnFocusField(text: String): SelectAllOnFocusField {
+    val field = remember { SelectAllOnFocusField(text) }
+    field.sync(text)
+    return field
 }

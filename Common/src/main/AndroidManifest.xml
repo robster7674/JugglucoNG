@@ -22,6 +22,7 @@
     <uses-permission android:name="android.permission.NFC" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <!--
         Emergency SMS destinations only. Requested at runtime, never on first launch,
@@ -161,11 +162,27 @@
             android:enabled="true"
             android:exported="false" />
         <receiver
+            android:name=".receivers.VoiceReadingsReceiver"
+            android:enabled="true"
+            android:exported="false" />
+        <receiver
+            android:name=".alerts.QuietWindowReceiver"
+            android:enabled="true"
+            android:exported="false" />
+        <receiver
             android:name=".drivers.aidex.AiDexScanReceiver"
             android:enabled="true"
             android:exported="false" />
         <receiver
             android:name=".drivers.icanhealth.ICanHealthReconnectReceiver"
+            android:enabled="true"
+            android:exported="false" />
+        <receiver
+            android:name=".drivers.nightscout.NightscoutFollowerPollReceiver"
+            android:enabled="true"
+            android:exported="false" />
+        <receiver
+            android:name=".share.lumiflex.LumiflexFollowerPollReceiver"
             android:enabled="true"
             android:exported="false" />
         <receiver
@@ -228,6 +245,9 @@
         <activity
             android:name=".ui.AlarmActivity"
             android:exported="false"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:autoRemoveFromRecents="true"
             android:showOnLockScreen="true"
             android:showWhenLocked="true"
             android:turnScreenOn="true"

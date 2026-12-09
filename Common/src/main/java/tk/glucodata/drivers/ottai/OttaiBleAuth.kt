@@ -43,15 +43,15 @@ object OttaiBleAuth {
         return kpg.generateKeyPair()
     }
 
-    /** p.r — BigInteger to bytes: strip leading 0x00 sign byte, left-pad to min 24. */
+    /** P-256 coordinate: strip the BigInteger sign byte and left-pad to exactly 32 bytes. */
     fun coordBytes(value: BigInteger): ByteArray {
         var b = value.toByteArray()
         if (b.isNotEmpty() && b[0] == 0.toByte()) {
             b = b.copyOfRange(1, b.size)
         }
-        if (b.size >= 24) return b
-        val out = ByteArray(24)
-        System.arraycopy(b, 0, out, 24 - b.size, b.size)
+        if (b.size >= 32) return b
+        val out = ByteArray(32)
+        System.arraycopy(b, 0, out, 32 - b.size, b.size)
         return out
     }
 
@@ -77,15 +77,17 @@ object OttaiBleAuth {
 
     /**
      * Build the 3-byte app auth time from the device's current-time bytes.
-     * inc = LE32(deviceTime) + 1; low3 = [inc&0xFF, (inc>>8)&0xFF, (inc>>16)&0xFF];
-     * time3 = [low3[2], low3[0], low3[1]]  (the decompiled `[b2,b0,b1]` reorder).
+     * The official client parses the bytes big-endian, adds one, emits four
+     * little-endian bytes, re-parses those big-endian, then emits three bytes
+     * little-endian. This is equivalent to selecting bits 24..8 in that order.
      */
     fun appTime3(deviceTimeBytes: ByteArray): ByteArray {
-        val inc = bytesToIntLE(deviceTimeBytes) + 1
-        val b0 = (inc and 0xFF).toByte()
-        val b1 = ((inc ushr 8) and 0xFF).toByte()
-        val b2 = ((inc ushr 16) and 0xFF).toByte()
-        return byteArrayOf(b2, b0, b1)
+        val inc = BigInteger(1, deviceTimeBytes).add(BigInteger.ONE)
+        return byteArrayOf(
+            inc.shiftRight(24).and(BigInteger.valueOf(0xFF)).toByte(),
+            inc.shiftRight(16).and(BigInteger.valueOf(0xFF)).toByte(),
+            inc.shiftRight(8).and(BigInteger.valueOf(0xFF)).toByte(),
+        )
     }
 
     /**

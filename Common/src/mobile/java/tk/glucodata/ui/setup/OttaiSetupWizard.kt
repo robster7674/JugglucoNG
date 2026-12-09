@@ -1,11 +1,17 @@
 // JugglucoNG — Ottai Setup Wizard
 //
-// Ottai setup keeps all protocol decisions in the driver/cloud helpers. The UI
-// collects account/materials, scans QR/NFC when useful, and starts the managed
-// sensor connection; first-use activation is handled during connect.
+// Ottai setup keeps all protocol decisions in the driver/cloud helpers. The UI collects the
+// account or a credentials file, wakes the sensor over NFC where the sensor needs it, picks the
+// sensor from a Bluetooth scan, and starts the managed sensor connection; first-use activation
+// is handled during connect. The pages themselves are laid out in OttaiSetupScreens.kt.
+
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
 
 package tk.glucodata.ui.setup
 
+import tk.glucodata.ui.components.SensorWizardHero
+import tk.glucodata.ui.components.HeroCompanion
+import tk.glucodata.ui.components.rememberSensorHeroCompact
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
@@ -18,238 +24,294 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.material3.TextButton
+import tk.glucodata.ui.components.AdaptiveTrailingRow
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Card
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Bluetooth
-import androidx.compose.material.icons.filled.Cloud
-import androidx.compose.material.icons.filled.FileDownload
-import androidx.compose.material.icons.filled.FileUpload
-import androidx.compose.material.icons.filled.Nfc
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
+import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import tk.glucodata.Log
 import tk.glucodata.R
+import tk.glucodata.ui.components.SensorType
 import tk.glucodata.SensorBluetooth
 import tk.glucodata.drivers.ottai.OttaiBleManager
 import tk.glucodata.drivers.ottai.OttaiCloudClient
 import tk.glucodata.drivers.ottai.OttaiConstants
+import tk.glucodata.drivers.ottai.OttaiFirmwareMode
+import tk.glucodata.drivers.ottai.OttaiFirmwareSession
+import tk.glucodata.drivers.ottai.OttaiFirmwareStage
+import tk.glucodata.drivers.ottai.OttaiFirmwareState
 import tk.glucodata.drivers.ottai.OttaiNfc
 import tk.glucodata.drivers.ottai.OttaiRegistry
-import tk.glucodata.drivers.ottai.normalizeOttaiCnPhone
+import tk.glucodata.ui.components.AppTopBar
+import tk.glucodata.ui.components.CardPosition
 import tk.glucodata.ui.components.SettingsItem
 import tk.glucodata.ui.util.BleDeviceScanner
-import tk.glucodata.ui.util.ConnectedButtonGroup
+import tk.glucodata.ui.util.findActivity
 import tk.glucodata.ui.util.rememberBleScanner
 import java.util.UUID
+import kotlin.coroutines.resume
+import tk.glucodata.ui.symbols.Symbols
 
-// SENSOR is the main setup surface. ACCOUNT_SENSORS is pick-only: a row fills the
-// cloud-id field instead of silently connecting.
-private enum class OttaiSetupStep { SENSOR, ACCOUNT_SENSORS, REGISTER, CONNECTING, SUCCESS }
+/**
+ * Setup opens on SEARCH: the account (sign-in form or who is signed in) on top, then the nearby
+ * list. Picking a sensor anywhere (the list, QR, Saved sensors, an imported file) shows its card
+ * on the search page. The separate unbind action only releases the cloud binding; nothing
+ * connects until Connect.
+ */
+internal enum class OttaiSetupStep { SEARCH, QR, SAVED_SENSORS, REGISTER, CONNECTING, SUCCESS }
 
 /**
  * Cloud account region. CN is the original phone+SMS app (api.ottai.com); Global (Ottai
- * com.ottai.seas, seas.ottai.com) and syai (ru.syai.com) are username/email + password and
+ * com.ottai.seas, seas.ottai.com) and syai (api.syai.com) are username/email + password and
  * share the same API. [usesSms] picks the login form.
  */
-private enum class OttaiRegion(
-    val labelRes: Int,
+internal enum class OttaiRegion(
+    val fullLabelRes: Int,
     val base: String,
     val usesSms: Boolean,
     val webBase: String?,  // website account API (email login + registration); null = no web account flow
 ) {
-    CN(R.string.ottai_region_cn, OttaiConstants.API_BASE, true, null),
-    GLOBAL(R.string.ottai_region_global, OttaiConstants.API_BASE_GLOBAL, false, OttaiConstants.WEB_BASE_OTTAI),
+    CN(R.string.ottai_region_cn_full, OttaiConstants.API_BASE, true, null),
+    GLOBAL(R.string.ottai_region_global_full, OttaiConstants.API_BASE_GLOBAL, false, OttaiConstants.WEB_BASE_OTTAI),
     SYAI(R.string.ottai_region_syai, OttaiConstants.API_BASE_SYAI, false, OttaiConstants.WEB_BASE_SYAI),
 }
-private const val OTTAI_SCAN_DURATION_MS = 30_000L
+
+/** The region a stored session belongs to. Syai used to be shown as Global here. */
+internal fun ottaiRegionForApiBase(apiBase: String): OttaiRegion =
+    OttaiRegion.entries.firstOrNull { it.base == apiBase } ?: OttaiRegion.GLOBAL
+
 private const val OTTAI_OFFICIAL_RSSI_THRESHOLD = -70
 /**
- * How often the panel re-reads the managed-sensor list and its live GATT state. The driver
- * reconnects an added sensor within a second of any drop, so "added" flips to "connected"
- * while the panel is open and the list has to follow.
+ * How often the saved-sensors page re-reads the live GATT state. The driver reconnects an added
+ * sensor within a second of any drop, so "added" flips to "connected" while the page is open and
+ * the list has to follow.
  */
 private const val OTTAI_KNOWN_SENSOR_REFRESH_MS = 2_000L
 private const val OTTAI_SCAN_LOG = "OttaiBleScanPanel"
 
-/**
- * What one [fetchOttaiMaterials] run produced: [materials] when a route yielded a usable auth-key
- * set, and the FIRST cloud failure the chain hit.
- *
- * Only the first failure is actionable, and it cannot be read off
- * [OttaiCloudClient.lastFailure] afterwards: every route clears that field the moment its own HTTP
- * call succeeds, and getBindDevice DOES succeed for a MAC the account has not bound — it just
- * answers with a different sensor. So validate's AppUser_AlreadyBinding was erased by the very next
- * step and the user was left with the generic "no materials for this cloud ID".
- */
 private data class OttaiMaterialFetch(
     val materials: OttaiRegistry.DeviceMaterials?,
     val failure: OttaiCloudClient.CloudFailure? = null,
+    val validatedDeviceVersion: String = "",
+    val requiresV3Bootstrap: Boolean = false,
 )
 
-/**
- * Fetch + decrypt the per-sensor materials for a MAC: prefer locally-saved ones, else
- * validate-by-mac against the cloud (requires being signed in) and persist. Returns
- * no materials if neither yields a usable auth-key set.
- */
+/** Resolve credentials only for an explicit Connect, before the wizard opens the BLE session. */
 private fun fetchOttaiMaterials(
     context: Context,
-    mac: String,
-    deviceVersion: String? = null,
-    historicalActiveTimeMs: Long = 0L,
+    canonical: String,
+    deviceVersion: String?,
+    historicalActiveTimeMs: Long,
 ): OttaiMaterialFetch {
-    val canonical = OttaiConstants.canonicalSensorId(mac).ifEmpty { return OttaiMaterialFetch(null) }
     OttaiRegistry.loadMaterials(context, canonical).takeIf { it.authKeys != null }
         ?.let { return OttaiMaterialFetch(it) }
-    // validate-by-mac works for an unbound sensor, but one we already activated returns
-    // AppDevice_AlreadyUsed there. Fall back to getBindDevice — the currently-bound sensor's
-    // materials (incl. the cgmDeviceMethodVO method) — without needing to re-bind. Previously-used
-    // account sensors can still be recovered by a temporary bind/unbind when listDevices supplied
-    // the deviceVersion required by the bind endpoint.
-    fun viaValidate(): OttaiRegistry.DeviceMaterials? {
-        val resp = OttaiCloudClient.validateByMac(context, canonical) ?: return null
-        return OttaiCloudClient.toMaterials(context, canonical, resp)?.takeIf { it.authKeys != null }
+
+    val validation = OttaiCloudClient.validateForSetupWithResult(context, canonical)
+    if (validation.failure?.isTokenInvalid == true) return OttaiMaterialFetch(null, validation.failure)
+    val validated = validation.value
+    val validatedVersion = validated?.device?.deviceVersion.orEmpty()
+    var materials = validated?.device?.takeIf { it.keyA.isNotBlank() }
+        ?.let { OttaiCloudClient.toMaterials(context, canonical, it) }
+    if (materials == null) {
+        val binding = OttaiCloudClient.getBindDeviceWithResult(context)
+        if (binding.failure?.isTokenInvalid == true) return OttaiMaterialFetch(null, binding.failure)
+        val bound = binding.value?.takeIf {
+            OttaiConstants.matchesCanonicalOrKnownNativeAlias(it.mac, canonical)
+        }
+        materials = bound?.let {
+            OttaiCloudClient.toMaterials(context, OttaiConstants.canonicalSensorId(it.mac), it)
+        }
+        val failure = validation.failure ?: binding.failure
+        if (materials == null) {
+            if (validated?.requiresV3Bind == true || failure?.isOtaUpgradeRequired == true) {
+                return OttaiMaterialFetch(null, failure, validatedVersion, requiresV3Bootstrap = true)
+            }
+            // Recover historical keys only with an affirmative sensor/account result.
+            // A gateway or credential failure must not turn into a temporary cloud bind.
+            if (!ottaiCanRecoverHistoricalCredentials(validation.failure, binding.failure)) {
+                return OttaiMaterialFetch(null, failure, validatedVersion)
+            }
+            val version = OttaiCloudClient.materialBindDeviceVersion(context, deviceVersion, failure?.code)
+                ?: return OttaiMaterialFetch(null, failure, validatedVersion)
+            val response = OttaiCloudClient.bindForMaterials(context, canonical, version, historicalActiveTimeMs)
+                ?: return OttaiMaterialFetch(null, failure, validatedVersion)
+            val boundId = OttaiConstants.canonicalSensorId(response.mac).ifBlank { canonical }
+            if (!OttaiConstants.matchesCanonicalOrKnownNativeAlias(boundId, canonical)) {
+                return OttaiMaterialFetch(null, failure, validatedVersion)
+            }
+            materials = OttaiCloudClient.toMaterials(context, canonical, response)
+                ?: return OttaiMaterialFetch(null, failure, validatedVersion)
+        }
     }
-    fun viaBound(): OttaiRegistry.DeviceMaterials? {
-        val resp = OttaiCloudClient.getBindDevice(context) ?: return null
-        val boundId = OttaiConstants.canonicalSensorId(resp.mac)
-        if (!OttaiConstants.matchesCanonicalOrKnownNativeAlias(boundId, canonical)) return null
-        return OttaiCloudClient.toMaterials(context, boundId, resp)?.takeIf { it.authKeys != null }
-    }
-    fun viaTemporaryBind(): OttaiRegistry.DeviceMaterials? {
-        // Deliberately still gated on a deviceVersion supplied by an explicit tap on the account
-        // device list. Looking it up by MAC would make this route reachable from the auto-fetch
-        // effect, which is keyed on the cloud id and runs on every edit of the MAC field and on
-        // every QR scan — and bindForMaterials POSTs activeTime = now(), which the server echoes
-        // back and saveMaterials persists. Typing the MAC of a sensor that is currently running
-        // would then silently reset its start time, the exact corruption class that produces a
-        // poisoned dataNo ceiling. Reaching this route must stay a deliberate act.
-        val version = deviceVersion?.trim()?.takeIf { it.isNotBlank() } ?: return null
-        val resp = OttaiCloudClient.bindForMaterials(
-            context,
-            canonical,
-            version,
-            historicalActiveTimeMs,
-        ) ?: return null
-        val boundId = OttaiConstants.canonicalSensorId(resp.mac).ifBlank { canonical }
-        if (!OttaiConstants.matchesCanonicalOrKnownNativeAlias(boundId, canonical)) return null
-        return OttaiCloudClient.toMaterials(context, canonical, resp)?.takeIf { it.authKeys != null }
-    }
-    var failure: OttaiCloudClient.CloudFailure? = null
-    fun step(route: () -> OttaiRegistry.DeviceMaterials?): OttaiRegistry.DeviceMaterials? =
-        route().also { if (it == null && failure == null) failure = OttaiCloudClient.lastFailure }
-    val m = step { viaValidate() } ?: step { viaBound() } ?: step { viaTemporaryBind() }
-        ?: return OttaiMaterialFetch(null, failure)
     OttaiRegistry.saveDraftRecord(
         context,
         canonical,
         OttaiConstants.macWithColons(canonical),
         OttaiConstants.DEFAULT_DISPLAY_NAME,
     )
-    OttaiRegistry.saveMaterials(context, canonical, m)
-    return OttaiMaterialFetch(m)
+    if (!OttaiRegistry.saveMaterials(context, canonical, materials)) {
+        return OttaiMaterialFetch(
+            null,
+            OttaiCloudClient.CloudFailure("Could not save sensor materials"),
+            validatedVersion,
+        )
+    }
+    return OttaiMaterialFetch(materials, validatedDeviceVersion = validatedVersion)
 }
 
-/**
- * The message for a material fetch that produced nothing. AppUser_AlreadyBinding gets its own
- * headline because the generic one hides the single thing the user can act on, and every failure
- * names the credentials-file route: the 2026-07-29 activation ended there after twelve refused
- * validate calls, with the cloud never supplying anything.
- */
+internal fun ottaiCanRecoverHistoricalCredentials(
+    validation: OttaiCloudClient.CloudFailure?,
+    binding: OttaiCloudClient.CloudFailure?,
+): Boolean = binding == null && (validation == null ||
+    validation.code in setOf(OttaiCloudClient.BIZ_OUT_OF_PRODUCE_TIME, "AppDevice_AlreadyUsed"))
+
 private fun ottaiMaterialFailureMessage(
     context: Context,
     failure: OttaiCloudClient.CloudFailure?,
 ): String {
-    // A fetch that THREW never returned its captured failure, so fall back to the client's last
-    // one rather than showing a bare headline — that path used to append lastError and must not
-    // come out of this change with less detail than it had.
-    val effective = failure ?: OttaiCloudClient.lastFailure
-    val headline = if (effective?.code.equals(OttaiCloudClient.BIZ_ALREADY_BINDING, ignoreCase = true)) {
-        context.getString(R.string.ottai_cloud_already_binding)
-    } else {
-        context.getString(R.string.ottai_connect_saved_fail)
+    val effective = failure
+    if (effective?.isTokenInvalid == true) return context.getString(R.string.ottai_session_invalid)
+    // Not a fetch problem either: the offline routes cannot produce keys the backend withholds.
+    if (effective?.isOtaUpgradeRequired == true) return context.getString(R.string.ottai_ota_upgrade_required)
+    if (effective?.isServerUnreachable == true) return context.getString(R.string.ottai_server_unreachable)
+    if (effective?.code.equals(OttaiCloudClient.BIZ_ALREADY_BINDING, ignoreCase = true)) {
+        return context.getString(R.string.ottai_already_binding_hint)
     }
-    val detail = effective?.text.orEmpty().takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
-    return headline + detail + "\n" + context.getString(R.string.ottai_cloud_offline_routes)
+    return context.getString(R.string.ottai_fetch_failed)
 }
 
 /**
  * Add + connect a sensor whose materials are already saved. This is called only from
  * the explicit setup action; [activate] arms the irreversible first-use sequence.
  */
+internal fun ottaiFirmwareEntryAvailable(signedIn: Boolean, sessionReady: Boolean,
+    hasAddress: Boolean, pending: Boolean): Boolean =
+    pending || (signedIn && sessionReady && hasAddress)
+
+internal fun ottaiConnectFailureMessage(context: Context, sensorId: String): String = context.getString(
+    if (OttaiFirmwareSession.hasPendingSetup(context, sensorId)) R.string.ottai_ota_pending
+    else R.string.status_connection_failed,
+)
+
+/** Preserve a selected/saved BLE address when the inline card has lost its transient value. */
+internal fun ottaiSetupBleAddress(vararg addresses: String?): String? =
+    addresses.firstNotNullOfOrNull { OttaiConstants.normalizeBleAddress(it, allowPlain = false) }
+
+/**
+ * An Ottai sensor ID is its public BLE MAC: the nearby list derives the ID from the address and
+ * the managed connection already falls back to it. So a scanned or typed ID is connectable
+ * without also picking the advertisement. Box serials and other codes have no address.
+ */
+internal fun ottaiSensorIdBleAddress(sensorId: String?): String? {
+    val canonical = OttaiConstants.canonicalSensorId(sensorId)
+    if (!OttaiConstants.looksLikeMac(canonical)) return null
+    return OttaiConstants.normalizeBleAddress(OttaiConstants.macWithColons(canonical))
+}
+
+/**
+ * The address setup connects to: a nearby pick, then the saved draft/managed address (an Ottai
+ * address can change across activation, and import carries the saved one), and only then the
+ * address the ID itself spells. Pickers without an observed address leave theirs empty.
+ */
+internal fun ottaiSetupBleAddressOrder(selected: String?, draft: String?, managed: String?, sensorId: String?): String? =
+    ottaiSetupBleAddress(selected, draft, managed, ottaiSensorIdBleAddress(sensorId))
+
+private fun ottaiResolvedSetupBleAddress(context: Context, sensorId: String, selected: String?): String? {
+    val canonical = OttaiConstants.canonicalSensorId(sensorId)
+    if (canonical.isEmpty()) return ottaiSetupBleAddress(selected)
+    return ottaiSetupBleAddressOrder(selected,
+        OttaiRegistry.findDraftRecord(context, canonical)?.address,
+        OttaiRegistry.findRecord(context, canonical)?.address,
+        canonical)
+}
+
+/** The setup coroutine owns BLE until preparation finishes or the wizard leaves. */
+private suspend fun awaitOttaiPreparation(context: Context, id: String, address: String): OttaiFirmwareState? =
+    suspendCancellableCoroutine { continuation ->
+        val session = OttaiFirmwareSession.start(context, id, address, OttaiFirmwareMode.PREACTIVATION,
+            prepareForSetup = true) { state ->
+            if (continuation.isActive && state.stage in setOf(OttaiFirmwareStage.COMPLETE, OttaiFirmwareStage.FAILED)) {
+                continuation.resume(state)
+            }
+        }
+        if (session == null) continuation.resume(null)
+        else continuation.invokeOnCancellation { session.dispose() }
+    }
+
 private fun connectOttaiSensor(
     context: Context,
     mac: String,
     bleAddress: String? = null,
     activate: Boolean,
+    alreadyActive: Boolean,
 ): Boolean {
     val canonical = OttaiConstants.canonicalSensorId(mac).ifEmpty { return false }
+    if (OttaiFirmwareSession.hasPendingSetup(context, canonical)) return false
+    val ble = ottaiResolvedSetupBleAddress(context, canonical, bleAddress)
+        ?: OttaiConstants.macWithColons(canonical)
     if (OttaiRegistry.loadMaterials(context, canonical).authKeys == null) return false
-    val ble = OttaiConstants.normalizeBleAddress(
-        bleAddress, allowPlain = false,
-    ) ?: OttaiConstants.normalizeBleAddress(
-        OttaiRegistry.findDraftRecord(context, canonical)?.address, allowPlain = false,
-    ) ?: OttaiConstants.normalizeBleAddress(
-        OttaiRegistry.findRecord(context, canonical)?.address, allowPlain = false,
-    ) ?: OttaiConstants.macWithColons(canonical)
+    // Yield Android's scan slot before the managed connection starts.
+    OttaiSetupScanHold.stopPanelScans()
     return OttaiRegistry.addSensorForUserConnect(
         context,
         canonical,
         ble,
         OttaiConstants.DEFAULT_DISPLAY_NAME,
         activate = activate,
-        // Cloud activeTime is not authoritative. The explicit setup action may safely
-        // arm activation and let the authenticated command byte decide: <3 activates,
-        // 3 streams, and >=4 remains ended without a lifetime write.
-        activateIfNeeded = true,
+        // The managed connection checks the authenticated command status before it activates.
+        activateIfNeeded = !alreadyActive,
+        alreadyActive = alreadyActive,
     ) != null
 }
 
@@ -287,13 +349,7 @@ private data class OttaiScanStats(
         get() = strongHits > 0 && strongHits * 2 > totalHits
 }
 
-/** A sensor this app already manages, with its live link state. */
-private data class OttaiKnownSensor(
-    val record: OttaiRegistry.SensorRecord,
-    val connected: Boolean,
-)
-
-private enum class OttaiMaterialState {
+internal enum class OttaiMaterialState {
     MISSING,
     READY_TO_ACTIVATE,
     WARMING_UP,
@@ -302,7 +358,85 @@ private enum class OttaiMaterialState {
     PARTIAL,
 }
 
-private fun ottaiMaterialState(
+internal enum class OttaiSetupConnectRoute {
+    STORED_MATERIALS,
+    V3_CREDENTIAL_BOOTSTRAP,
+    BLOCKED,
+}
+
+internal fun ottaiSetupConnectRoute(
+    hasAuthKeys: Boolean,
+    requiresV3Bootstrap: Boolean,
+    signedIn: Boolean,
+): OttaiSetupConnectRoute = when {
+    hasAuthKeys -> OttaiSetupConnectRoute.STORED_MATERIALS
+    requiresV3Bootstrap && signedIn -> OttaiSetupConnectRoute.V3_CREDENTIAL_BOOTSTRAP
+    else -> OttaiSetupConnectRoute.BLOCKED
+}
+
+/** Exact active cloud binding for the selected account sensor; never resolves by suffix/alias. */
+internal fun ottaiActiveCloudUnbindTarget(
+    selectedSensorId: String,
+    devices: List<OttaiCloudClient.DeviceSummary>?,
+): OttaiCloudClient.DeviceSummary? {
+    val selected = OttaiConstants.canonicalSensorId(selectedSensorId)
+    if (!OttaiConstants.looksLikeMac(selected)) return null
+    return devices?.firstOrNull { device ->
+        device.isActive && OttaiConstants.canonicalSensorId(device.mac) == selected
+    }
+}
+
+/**
+ * Account bindings no managed sensor accounts for: what a sensor removed without unbinding, or
+ * one that simply ended, leaves behind. The account holds one binding at a time, so a stale one
+ * blocks the next activation (AppUser_AlreadyBinding) until something releases it.
+ */
+internal fun ottaiUnusedCloudBindings(
+    devices: List<OttaiCloudClient.DeviceSummary>?,
+    managedSensorIds: Collection<String>,
+): List<OttaiCloudClient.DeviceSummary> {
+    val managed = managedSensorIds.map(OttaiConstants::canonicalSensorId).toSet()
+    return devices.orEmpty().filter { device ->
+        val mac = OttaiConstants.canonicalSensorId(device.mac)
+        device.isActive && OttaiConstants.looksLikeMac(mac) && mac !in managed
+    }.distinctBy { OttaiConstants.canonicalSensorId(it.mac) }
+}
+
+internal enum class OttaiCloudBindingUiState {
+    HIDDEN,
+    CHECKING,
+    BOUND,
+    NOT_BOUND,
+    ERROR,
+}
+
+/** Binding feedback is scoped to the exact selected MAC so stale account results never leak. */
+internal fun ottaiCloudBindingUiState(
+    signedIn: Boolean,
+    selectedSensorId: String,
+    checkingSensorId: String,
+    checkedSensorId: String,
+    failedSensorId: String,
+    devices: List<OttaiCloudClient.DeviceSummary>?,
+): OttaiCloudBindingUiState {
+    if (!signedIn) return OttaiCloudBindingUiState.HIDDEN
+    val selected = OttaiConstants.canonicalSensorId(selectedSensorId)
+    if (!OttaiConstants.looksLikeMac(selected)) return OttaiCloudBindingUiState.HIDDEN
+    return when (selected) {
+        OttaiConstants.canonicalSensorId(checkingSensorId) -> OttaiCloudBindingUiState.CHECKING
+        OttaiConstants.canonicalSensorId(failedSensorId) -> OttaiCloudBindingUiState.ERROR
+        OttaiConstants.canonicalSensorId(checkedSensorId) -> {
+            if (ottaiActiveCloudUnbindTarget(selected, devices) != null) {
+                OttaiCloudBindingUiState.BOUND
+            } else {
+                OttaiCloudBindingUiState.NOT_BOUND
+            }
+        }
+        else -> OttaiCloudBindingUiState.HIDDEN
+    }
+}
+
+internal fun ottaiMaterialState(
     materials: OttaiRegistry.DeviceMaterials?,
     recoveredStartMs: Long = 0L,
     activatedLifetimeMs: Long = 0L,
@@ -326,6 +460,26 @@ private fun ottaiMaterialState(
     return OttaiMaterialState.ACTIVE
 }
 
+/** Everything this phone can connect without the cloud, with the state each sensor is in. */
+private fun loadOttaiSavedSensors(context: Context): List<OttaiSavedSensor> {
+    val managed = OttaiRegistry.persistedRecords(context)
+    return OttaiRegistry.savedMaterialRecords(context).mapNotNull { record ->
+        val id = OttaiConstants.canonicalSensorId(record.sensorId).ifEmpty { record.sensorId }
+        val materials = OttaiRegistry.loadMaterials(context, id)
+        if (materials.authKeys == null) return@mapNotNull null
+        OttaiSavedSensor(
+            record = record,
+            managed = managed.any { it.matchesId(id) },
+            materials = materials,
+            state = ottaiMaterialState(
+                materials,
+                OttaiRegistry.loadProvisionalActiveTime(context, id),
+                OttaiRegistry.loadAcceptedMaxActive(context, id),
+            ),
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OttaiSetupWizard(
@@ -334,6 +488,12 @@ fun OttaiSetupWizard(
 ) {
     val tag = "OttaiSetupWizard"
     val ui = rememberWizardUiMetrics()
+    // Restricted mode: adding the sensor works as usual, including the cloud unbind a new
+    // sensor needs before it will connect (it releases the account binding and deletes
+    // nothing here). Deleting or exporting saved keys and the manual firmware entry need full
+    // mode: while restricted they say so, and the setup stays where it is.
+    val fullModeGuard = tk.glucodata.ui.restricted.rememberFullModeGuard()
+    val restrictedLocked = tk.glucodata.RestrictedMode.state.collectAsStateWithLifecycle().value.locked
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -344,73 +504,212 @@ fun OttaiSetupWizard(
             OttaiRegistry.loadGlucoseSecretKey(context).isNotBlank()
     }
     var signedIn by remember { mutableStateOf(alreadySignedIn) }
-    var step by remember { mutableStateOf(OttaiSetupStep.SENSOR) }
+    var step by remember { mutableStateOf(OttaiSetupStep.SEARCH) }
+    // Keep the selection on the search page; scroll to it after choosing a sensor.
+    var searchScrollRequest by remember { mutableStateOf(0) }
+    var focusSelectedSensor by remember { mutableStateOf(false) }
+    var signInReturn by remember { mutableStateOf<OttaiSetupStep?>(null) }
+    val signInForm = remember { OttaiSignInForm() }
 
-    var phone by remember { mutableStateOf("") }
-    var region by remember {
-        mutableStateOf(
-            if (alreadySignedIn && OttaiRegistry.loadApiBase(context) == OttaiConstants.API_BASE) {
-                OttaiRegion.CN
-            } else {
-                OttaiRegion.GLOBAL
-            },
-        )
+    // The backend of the stored session.
+    val accountApiBase = remember(signedIn) { OttaiRegistry.loadApiBase(context) }
+    val accountRegion = ottaiRegionForApiBase(accountApiBase)
+    // Prefer the login the user typed; fall back to the numeric userId for sessions signed in
+    // before the login was persisted.
+    val accountLogin = remember(signedIn) {
+        OttaiRegistry.loadAccountLogin(context).ifBlank { OttaiRegistry.loadUserId(context) }
     }
-    var code by remember { mutableStateOf("") }
-    var requestId by remember { mutableStateOf("") }
-    var smsStatus by remember { mutableStateOf("") }
-    var smsStatusIsError by remember { mutableStateOf(false) }
-    var password by remember { mutableStateOf("") }
+    var region by remember { mutableStateOf(if (alreadySignedIn) accountRegion else OttaiRegion.GLOBAL) }
+    var accountMessage by remember { mutableStateOf("") }
+
     var cloudId by remember { mutableStateOf("") }
+    var sensorEditPending by remember { mutableStateOf(false) }
     var selectedDeviceVersion by remember { mutableStateOf("") }
     var selectedAccountDevice by remember { mutableStateOf<OttaiCloudClient.DeviceSummary?>(null) }
     var bleAddress by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var connecting by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
+    var statusIsError by remember { mutableStateOf(false) }
     var currentMaterials by remember { mutableStateOf<OttaiRegistry.DeviceMaterials?>(null) }
     var materialLoading by remember { mutableStateOf(false) }
-    var lastAutoFetchId by remember { mutableStateOf("") }
+    var preparingSensor by remember { mutableStateOf(false) }
+    var showFirmware by remember { mutableStateOf(false) }
+    var firmwareSession by remember { mutableStateOf<OttaiFirmwareSession?>(null) }
+    val discoveryPaused = showFirmware || preparingSensor || firmwareSession != null
+    var lastSerialLookup by remember { mutableStateOf("") }
     var materialRefresh by remember { mutableStateOf(0) }
     // The account's sensors (current + past); null = not loaded yet, empty = none.
     var devices by remember { mutableStateOf<List<OttaiCloudClient.DeviceSummary>?>(null) }
     var devicesLoading by remember { mutableStateOf(false) }
-    // Locally-saved sensors (imported or fetched) that can connect with no network.
-    var savedSensors by remember { mutableStateOf<List<OttaiRegistry.SensorRecord>>(emptyList()) }
+    var accountDevicesFailure by remember { mutableStateOf<OttaiCloudClient.CloudFailure?>(null) }
+    var cloudBindingCheckingId by remember { mutableStateOf("") }
+    var cloudBindingCheckedId by remember { mutableStateOf("") }
+    var cloudBindingFailedId by remember { mutableStateOf("") }
+    var pendingCloudUnbind by remember { mutableStateOf<OttaiCloudClient.DeviceSummary?>(null) }
+    // Locally-saved sensors (imported, fetched, or added) that can connect with no network.
+    var savedSensors by remember { mutableStateOf<List<OttaiSavedSensor>>(emptyList()) }
     var savedRefresh by remember { mutableStateOf(0) }
+    var connectedAddresses by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingDelete by remember { mutableStateOf<OttaiSavedSensor?>(null) }
+    var exportTargetId by remember { mutableStateOf("") }
+    // Restricted again (an adult left a confirmation open for a minute): the full-mode
+    // confirmation closes. Unbinding stays open: changing sensors needs it.
+    LaunchedEffect(restrictedLocked) {
+        if (restrictedLocked) pendingDelete = null
+    }
+    // Results of one-off acts (export, delete, unbind, a failed import) are said once and go.
+    val snackbar = remember { SnackbarHostState() }
+    fun announce(message: String) {
+        scope.launch { snackbar.showSnackbar(message) }
+    }
     var nfcScanRestartKey by remember { mutableStateOf(0) }
 
-    // When signed in and the account picker is relevant, pull the account's sensor list once.
-    LaunchedEffect(signedIn, step) {
-        if (signedIn && (step == OttaiSetupStep.SENSOR || step == OttaiSetupStep.ACCOUNT_SENSORS) &&
-            devices == null && !devicesLoading) {
-            devicesLoading = true
-            val list = withContext(Dispatchers.IO) {
-                runCatching { OttaiCloudClient.listDevices(context) }
-                    .onFailure { Log.w(tag, "listDevices: ${it.message}") }.getOrDefault(emptyList())
+    // Ottai China and Syai sensors stay silent until an NFC field wakes them, so the search
+    // listens for one the whole time it is open: for that account, or signed out, for the
+    // backend picked on the sign-in card. Ottai Global goes without.
+    val nfcWakeListening = OttaiConstants.requiresNfcActivationWake(
+        if (signedIn) accountApiBase else region.base,
+    )
+    var nfcWake by remember {
+        mutableStateOf(if (OttaiNfc.dumpMode) OttaiNfcWakeState.LISTENING else OttaiNfcWakeState.IDLE)
+    }
+
+    fun showStatus(message: String, error: Boolean = false) {
+        status = message
+        statusIsError = error
+    }
+
+    // The backend has rejected the stored session (AuthFailed_TokenInvalid). Every cloud call
+    // will keep failing, so stop presenting the account as signed in and say why: before this the
+    // wizard kept "Signed in" up while the device list silently stayed empty, and a user who had
+    // just signed up read that as email sign-in being broken.
+    val invalidateSession: () -> Unit = {
+        OttaiCloudClient.clearSession(context)
+        signedIn = false
+        devices = null
+        accountDevicesFailure = null
+        cloudBindingCheckingId = ""
+        cloudBindingCheckedId = ""
+        cloudBindingFailedId = ""
+        accountMessage = context.getString(R.string.ottai_session_invalid)
+        showStatus(context.getString(R.string.ottai_session_invalid), error = true)
+    }
+
+    val refreshAccountDevices: (String) -> Unit = refreshAccountDevices@{ sensorId ->
+        val canonical = OttaiConstants.canonicalSensorId(sensorId)
+        if (!signedIn || busy || devicesLoading || OttaiCloudClient.requiresGlobalSignIn(context)) return@refreshAccountDevices
+        cloudBindingCheckingId = canonical
+        cloudBindingCheckedId = ""
+        cloudBindingFailedId = ""
+        accountDevicesFailure = null
+        devicesLoading = true
+        val token = OttaiRegistry.loadAccessToken(context)
+        scope.launch {
+            val (list, failure) = withContext(Dispatchers.IO) {
+                val value = runCatching { OttaiCloudClient.accountDevices(context) }
+                    .onFailure { Log.w(tag, "refresh account sensors: ${it.message}") }
+                    .getOrNull()
+                value?.devices to value?.failure
             }
-            devices = list
+            if (OttaiRegistry.loadAccessToken(context) != token) {
+                devicesLoading = false
+                return@launch
+            }
+            if (list != null && failure == null) {
+                devices = list
+                cloudBindingCheckedId = canonical
+                Log.i(
+                    tag,
+                    "cloud binding refresh sensor=$canonical rows=${list.size} " +
+                        "active=${ottaiActiveCloudUnbindTarget(canonical, list) != null}",
+                )
+            } else if (failure?.isTokenInvalid == true) {
+                Log.w(tag, "cloud binding refresh sensor=$canonical rejected: session invalid")
+                invalidateSession()
+            } else {
+                devices = null
+                accountDevicesFailure = failure ?: OttaiCloudClient.CloudFailure("")
+                cloudBindingFailedId = canonical
+                Log.w(tag, "cloud binding refresh failed sensor=$canonical ${failure?.text.orEmpty()}")
+            }
+            cloudBindingCheckingId = ""
             devicesLoading = false
         }
     }
-    // Refresh the locally-saved list whenever we land on the sensor step (e.g. after import).
+
+    // While signed in, pull the account's sensor list once for the pages that use it.
+    LaunchedEffect(signedIn, step) {
+        if (signedIn && step in setOf(OttaiSetupStep.SEARCH, OttaiSetupStep.SAVED_SENSORS) &&
+            devices == null && !devicesLoading) {
+            // The load belongs to the wizard, so leaving a page cannot cancel it and leave
+            // devicesLoading stuck while the two account queries are still in flight.
+            refreshAccountDevices(cloudId)
+        }
+    }
+    // Refresh the locally-saved list whenever we land on a page that shows it (e.g. after import).
     LaunchedEffect(step, savedRefresh) {
-        if (step == OttaiSetupStep.SENSOR || step == OttaiSetupStep.ACCOUNT_SENSORS) {
-            savedSensors = withContext(Dispatchers.IO) {
-                OttaiRegistry.savedMaterialRecords(context)
-                    .filter { OttaiRegistry.loadMaterials(context, it.sensorId).authKeys != null }
-            }
+        if (step == OttaiSetupStep.SEARCH || step == OttaiSetupStep.SAVED_SENSORS) {
+            savedSensors = withContext(Dispatchers.IO) { loadOttaiSavedSensors(context) }
+        }
+    }
+    // A connected peripheral stops advertising, so the system's GATT list — polled, because the
+    // driver reconnects an added sensor within a second of any drop — is the only truthful
+    // "connected" for the saved page.
+    LaunchedEffect(step) {
+        if (step != OttaiSetupStep.SAVED_SENSORS) return@LaunchedEffect
+        while (true) {
+            connectedAddresses = withContext(Dispatchers.IO) { connectedBleAddresses(context) }
+            delay(OTTAI_KNOWN_SENSOR_REFRESH_MS)
         }
     }
 
     LaunchedEffect(signedIn) {
         if (!signedIn) {
-            lastAutoFetchId = ""
+            lastSerialLookup = ""
             materialLoading = false
+            cloudBindingCheckingId = ""
+            cloudBindingCheckedId = ""
+            cloudBindingFailedId = ""
         }
     }
 
     LaunchedEffect(cloudId, signedIn, savedRefresh, materialRefresh) {
         val canonical = OttaiConstants.canonicalSensorId(cloudId)
+        if (sensorEditPending) {
+            // Wait for the complete pasted/typed code before making cloud requests.
+            if (OttaiConstants.looksLikeMac(canonical) || OttaiConstants.isBoxSerial(canonical)) delay(400L)
+            sensorEditPending = false
+        }
+        if (OttaiConstants.isBoxSerial(canonical)) {
+            currentMaterials = null
+            if (signedIn && !OttaiCloudClient.requiresGlobalSignIn(context) && lastSerialLookup != canonical) {
+                materialLoading = true
+                status = ""
+                val resolved = withContext(Dispatchers.IO) {
+                    OttaiCloudClient.resolveSetupSensorId(context, canonical)
+                }
+                // This effect is cancelled when selection or sign-in changes. Never apply a
+                // completed lookup to another selection, or persist materials under the serial.
+                if (OttaiConstants.canonicalSensorId(cloudId) == canonical && signedIn) {
+                    materialLoading = false
+                    if (resolved.sensorId != null) {
+                        cloudId = resolved.sensorId
+                        bleAddress = ""
+                        selectedAccountDevice = null
+                        selectedDeviceVersion = ""
+                        lastSerialLookup = ""
+                    } else {
+                        lastSerialLookup = canonical
+                        status = ottaiMaterialFailureMessage(context, resolved.failure)
+                        if (resolved.failure?.isTokenInvalid == true) invalidateSession()
+                    }
+                }
+            } else {
+                materialLoading = false
+            }
+            return@LaunchedEffect
+        }
         if (!OttaiConstants.looksLikeMac(canonical)) {
             currentMaterials = null
             materialLoading = false
@@ -428,58 +727,33 @@ fun OttaiSetupWizard(
         }
 
         currentMaterials = null
-        if (signedIn && lastAutoFetchId != canonical) {
-            lastAutoFetchId = canonical
-            materialLoading = true
-            status = ""
-            val selected = selectedAccountDevice?.takeIf {
-                OttaiConstants.matchesCanonicalOrKnownNativeAlias(it.mac, canonical)
-            }
-            val fetched = withContext(Dispatchers.IO) {
-                runCatching {
-                    fetchOttaiMaterials(
-                        context,
-                        canonical,
-                        selected?.deviceVersion ?: selectedDeviceVersion,
-                        selected?.bindTime ?: 0L,
-                    )
-                }
-                    .onFailure { Log.w(tag, "auto-fetch materials: ${it.message}") }
-                    .getOrNull()
-            }
-            if (OttaiConstants.canonicalSensorId(cloudId) == canonical) {
-                val materials = fetched?.materials
-                currentMaterials = materials
-                if (!materials?.deviceVersion.isNullOrBlank()) selectedDeviceVersion = materials?.deviceVersion.orEmpty()
-                materialLoading = false
-                status = if (materials != null) "" else ottaiMaterialFailureMessage(context, fetched?.failure)
-            }
-        } else {
-            materialLoading = false
-        }
+        materialLoading = false
     }
 
-    LaunchedEffect(step, region, currentMaterials) {
-        if (step == OttaiSetupStep.SENSOR &&
-            region == OttaiRegion.CN &&
-            ottaiMaterialState(currentMaterials) == OttaiMaterialState.READY_TO_ACTIVATE
-        ) {
+    // Listening is permanent while the search is open: every wake disarms the reader, so it is
+    // re-armed after each one. Keyed on the wake counter, not the shown state: a second wake
+    // leaves that at WOKE and would not re-run this.
+    // Once nothing here needs a wake (signed in to Ottai Global, or Global picked), setup must
+    // let go of NFC: a held capture swallows the next Libre or pen tap.
+    LaunchedEffect(step, nfcWakeListening, nfcScanRestartKey, discoveryPaused) {
+        if (!nfcWakeListening || discoveryPaused) {
+            OttaiNfc.disarmSetup()
+        } else if (step == OttaiSetupStep.SEARCH) {
             OttaiNfc.armForSetup()
-            status = context.getString(R.string.ottai_nfc_dump_armed)
         }
     }
 
-    // Keep one callback for the whole wizard so an automatically armed CN wake also
-    // restarts BLE discovery. Never leave NFC routing armed after the wizard closes.
+    // Keep one callback for the whole wizard so a wake from any page also restarts BLE
+    // discovery. Never leave NFC routing armed after the wizard closes.
     DisposableEffect(Unit) {
         val callback: (OttaiNfc.Result) -> Unit = { result ->
             scope.launch {
-                savedRefresh += 1
-                if (result.wakeDetected) nfcScanRestartKey += 1
-                status = if (result.wakeDetected) {
-                    context.getString(R.string.ottai_nfc_read_ok)
+                if (result.wakeDetected) {
+                    nfcWake = OttaiNfcWakeState.WOKE
+                    nfcScanRestartKey += 1
                 } else {
-                    context.getString(R.string.ottai_nfc_read_failed)
+                    // A non-wake tag leaves dump mode on: still listening.
+                    nfcWake = OttaiNfcWakeState.UNCONFIRMED
                 }
             }
         }
@@ -490,22 +764,44 @@ fun OttaiSetupWizard(
         }
     }
 
-    // Save the decrypted per-sensor materials to a file (portable to any device).
+    fun openSensor() {
+        sensorEditPending = false
+        focusSelectedSensor = true
+        searchScrollRequest += 1
+        step = OttaiSetupStep.SEARCH
+    }
+
+    fun openSignIn() {
+        signInReturn = step.takeIf { it != OttaiSetupStep.SEARCH }
+        focusSelectedSensor = false
+        searchScrollRequest += 1
+        step = OttaiSetupStep.SEARCH
+    }
+
+    // Save one sensor's decrypted materials to a file (portable to any device).
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
-        if (uri != null) scope.launch {
-            val msg = withContext(Dispatchers.IO) {
-                val id = OttaiConstants.canonicalSensorId(cloudId)
+        val id = exportTargetId
+        if (uri != null && id.isNotBlank()) scope.launch {
+            val (message, _) = withContext(Dispatchers.IO) {
                 val json = OttaiRegistry.exportJson(context, id)
-                    ?: return@withContext context.getString(R.string.ottai_save_nothing)
-                runCatching { context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray()) } }
-                    .fold({ context.getString(R.string.ottai_save_ok) }, { "Save failed: ${it.message}" })
+                    ?: return@withContext context.getString(R.string.ottai_save_nothing) to true
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray()) }
+                        ?: error("no output stream")
+                }.fold(
+                    { context.getString(R.string.ottai_save_ok) to false },
+                    {
+                        Log.w(tag, "export $id: ${it.message}")
+                        context.getString(R.string.ottai_save_failed) to true
+                    },
+                )
             }
-            status = msg
+            announce(message)
         }
     }
-    // Load materials from a file and connect — no server/login needed on this device.
+    // Load materials from a file and select that sensor — no server/login needed on this device.
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -527,584 +823,663 @@ fun OttaiSetupWizard(
             }
             if (id != null) {
                 cloudId = id
+                bleAddress = ""
                 val imported = withContext(Dispatchers.IO) { OttaiRegistry.loadMaterials(context, id) }
                 currentMaterials = imported
                 selectedDeviceVersion = imported.deviceVersion
-                lastAutoFetchId = ""
+                lastSerialLookup = ""
                 savedRefresh += 1
-                step = OttaiSetupStep.SENSOR
-                status = ""
+                showStatus("")
+                openSensor()
             } else {
-                status = context.getString(R.string.ottai_import_failed)
+                announce(context.getString(R.string.ottai_import_failed))
+            }
+        }
+    }
+    val launchImport = { importLauncher.launch(arrayOf("application/json", "text/*", "*/*")) }
+
+    pendingCloudUnbind?.let { target ->
+        val targetId = OttaiConstants.canonicalSensorId(target.mac)
+        AlertDialog(
+            onDismissRequest = { if (!busy) pendingCloudUnbind = null },
+            icon = {
+                Icon(
+                    Symbols.LinkOffFilled,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = { Text(stringResource(R.string.ottai_cloud_unbind_title)) },
+            text = { Text(stringResource(R.string.ottai_cloud_unbind_message, targetId)) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingCloudUnbind = null
+                        busy = true
+                        scope.launch {
+                            // Deliberately cloud-only. Do not call OttaiRegistry.removeSensor,
+                            // SensorBluetooth, or any BLE/native path from this action.
+                            val (released, failure) = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    OttaiCloudClient.unbindWithResult(context.applicationContext, targetId)
+                                }.onFailure {
+                                    Log.w(tag, "cloud-only unbind $targetId: ${it.message}")
+                                }.getOrDefault(OttaiCloudClient.UnbindResult(false))
+                            }
+                            busy = false
+                            val message = if (released) {
+                                val unboundAt = System.currentTimeMillis()
+                                devices = devices?.map { device ->
+                                    if (OttaiConstants.canonicalSensorId(device.mac) == targetId) {
+                                        device.copy(unbindTime = unboundAt, boundToAccount = false)
+                                    } else {
+                                        device
+                                    }
+                                }
+                                selectedAccountDevice = selectedAccountDevice?.let { selected ->
+                                    if (OttaiConstants.canonicalSensorId(selected.mac) == targetId) {
+                                        selected.copy(unbindTime = unboundAt, boundToAccount = false)
+                                    } else {
+                                        selected
+                                    }
+                                }
+                                context.getString(R.string.ottai_cloud_unbind_success)
+                            } else if (failure?.isTokenInvalid == true) {
+                                invalidateSession()
+                                null
+                            } else {
+                                context.getString(R.string.ottai_cloud_unbind_failed) +
+                                    failure?.text?.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
+                            }
+                            if (message != null) announce(message)
+                        }
+                    },
+                    enabled = !busy,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                    ),
+                    shapes = ButtonDefaults.shapes(),
+                    contentPadding = ButtonDefaults.ContentPadding,
+                ) {
+                    Text(stringResource(R.string.ottai_cloud_unbind_confirm))
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = { pendingCloudUnbind = null },
+                    enabled = !busy,
+                    shapes = ButtonDefaults.shapes(),
+                    contentPadding = ButtonDefaults.ContentPadding,
+                ) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
+
+    pendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            icon = {
+                Icon(
+                    Symbols.DeleteFilled,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                )
+            },
+            title = { Text(stringResource(R.string.ottai_delete_title)) },
+            text = { Text(stringResource(R.string.ottai_delete_message, target.sensorId)) },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingDelete = null
+                        scope.launch {
+                            val id = target.sensorId
+                            // forgetCredentials refuses a managed sensor; the page never offers
+                            // this for one.
+                            withContext(Dispatchers.IO) { OttaiRegistry.forgetCredentials(context, id) }
+                            if (OttaiConstants.canonicalSensorId(cloudId) == id) {
+                                currentMaterials = null
+                                materialRefresh += 1
+                            }
+                            savedRefresh += 1
+                            announce(context.getString(R.string.ottai_delete_done, id))
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                    ),
+                    shapes = ButtonDefaults.shapes(),
+                    contentPadding = ButtonDefaults.ContentPadding,
+                ) {
+                    Text(stringResource(R.string.delete))
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = { pendingDelete = null },
+                    shapes = ButtonDefaults.shapes(),
+                    contentPadding = ButtonDefaults.ContentPadding,
+                ) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
+
+    fun requestGlobalSignIn() {
+        signInForm.phone = OttaiRegistry.loadAccountLogin(context)
+        invalidateSession()
+        region = OttaiRegion.GLOBAL
+        accountMessage = context.getString(R.string.ottai_global_sign_in_again)
+        showStatus("")
+        openSignIn()
+    }
+
+    fun openFirmware(address: String) {
+        if (address.isNotBlank() && OttaiConstants.looksLikeMac(cloudId)) {
+            OttaiRegistry.saveDraftRecord(context, cloudId, address, OttaiConstants.DEFAULT_DISPLAY_NAME)
+        }
+        bleAddress = address
+        showFirmware = true
+    }
+
+    fun closeFirmware() {
+        showFirmware = false
+        savedRefresh += 1
+        materialRefresh += 1
+    }
+
+    fun startConnect(mac: String, selectedBleAddress: String?) {
+        if (busy || materialLoading || showFirmware) return
+        val canonical = OttaiConstants.canonicalSensorId(mac)
+        if (!OttaiConstants.looksLikeMac(canonical)) return
+        cloudId = canonical
+        val setupAddress = ottaiResolvedSetupBleAddress(context, canonical, selectedBleAddress)
+        if (OttaiFirmwareSession.hasPendingTransfer(context, canonical)) {
+            val firmware = firmwareSession
+            if (firmware == null) {
+                fullModeGuard { openFirmware(setupAddress.orEmpty()) }
+            } else {
+                scope.launch {
+                    firmware.closeAndAwaitRelease()
+                    if (cloudId == canonical && !showFirmware) {
+                        fullModeGuard { openFirmware(setupAddress.orEmpty()) }
+                    }
+                }
+            }
+            return
+        }
+        val hasLocalKeys = OttaiRegistry.loadMaterials(context, canonical).authKeys != null
+        if (!hasLocalKeys && OttaiCloudClient.requiresGlobalSignIn(context)) {
+            requestGlobalSignIn()
+            return
+        }
+        val selected = selectedAccountDevice?.takeIf {
+            OttaiConstants.matchesCanonicalOrKnownNativeAlias(it.mac, canonical)
+        }
+        val version = selected?.deviceVersion ?: selectedDeviceVersion
+        val firmware = firmwareSession
+        busy = true
+        connecting = true
+        showStatus("")
+        scope.launch {
+            try {
+                firmware?.closeAndAwaitRelease()
+                val pendingPreparation = OttaiFirmwareSession.hasPendingPreparation(context, canonical)
+                val fetched = if (pendingPreparation) OttaiMaterialFetch(null) else withContext(Dispatchers.IO) {
+                    runCatching { fetchOttaiMaterials(context, canonical, version, selected?.bindTime ?: 0L) }
+                        .getOrElse {
+                            Log.w(tag, "Could not read or save Ottai credentials: ${it.javaClass.simpleName}")
+                            OttaiMaterialFetch(null)
+                        }
+                }
+                val route = ottaiSetupConnectRoute(
+                    hasAuthKeys = fetched.materials?.authKeys != null,
+                    requiresV3Bootstrap = fetched.requiresV3Bootstrap,
+                    signedIn = OttaiCloudClient.loadOtaSession(context),
+                )
+                val needsPreparation = pendingPreparation || route == OttaiSetupConnectRoute.V3_CREDENTIAL_BOOTSTRAP
+                val alreadyActive: Boolean
+                val materials: OttaiRegistry.DeviceMaterials?
+                if (needsPreparation) {
+                    if (setupAddress == null) {
+                        showStatus(context.getString(R.string.status_connection_failed), error = true)
+                        return@launch
+                    }
+                    if (fetched.validatedDeviceVersion.isNotBlank()) selectedDeviceVersion = fetched.validatedDeviceVersion
+                    OttaiRegistry.saveDraftRecord(context, canonical, setupAddress, OttaiConstants.DEFAULT_DISPLAY_NAME)
+                    preparingSensor = true
+                    OttaiSetupScanHold.stopPanelScans()
+                    val prepared = awaitOttaiPreparation(context, canonical, setupAddress)
+                    if (prepared?.stage != OttaiFirmwareStage.COMPLETE) {
+                        val error = prepared?.errorCode.orEmpty()
+                        if (error.contains(OttaiCloudClient.BIZ_TOKEN_INVALID, true)) invalidateSession()
+                        else showStatus(context.getString(
+                            if (error.contains(OttaiCloudClient.BIZ_OTA_UPGRADE_REQUIRED, true))
+                                R.string.ottai_ota_upgrade_required else R.string.status_connection_failed
+                        ), error = true)
+                        return@launch
+                    }
+                    alreadyActive = prepared.setupSensorAlreadyActive
+                    materials = withContext(Dispatchers.IO) { OttaiRegistry.loadMaterials(context, canonical) }
+                } else {
+                    alreadyActive = false
+                    materials = fetched.materials
+                }
+                if (materials?.authKeys == null) {
+                    showStatus(ottaiMaterialFailureMessage(context, fetched.failure), error = true)
+                    if (fetched.failure?.isTokenInvalid == true) invalidateSession()
+                    return@launch
+                }
+                val connected = withContext(Dispatchers.IO) {
+                    val state = ottaiMaterialState(materials,
+                        OttaiRegistry.loadProvisionalActiveTime(context, canonical),
+                        OttaiRegistry.loadAcceptedMaxActive(context, canonical))
+                    connectOttaiSensor(context, canonical, setupAddress,
+                        activate = !alreadyActive && state == OttaiMaterialState.READY_TO_ACTIVATE,
+                        alreadyActive = alreadyActive)
+                }
+                if (connected) {
+                    currentMaterials = materials
+                    if (materials.deviceVersion.isNotBlank()) selectedDeviceVersion = materials.deviceVersion
+                    savedRefresh += 1
+                    step = OttaiSetupStep.CONNECTING
+                } else {
+                    showStatus(ottaiConnectFailureMessage(context, canonical), error = true)
+                    nfcScanRestartKey += 1
+                }
+            } finally {
+                preparingSensor = false
+                connecting = false
+                busy = false
             }
         }
     }
 
-    BackHandler {
-        when (step) {
-            OttaiSetupStep.SENSOR -> onDismiss()
-            OttaiSetupStep.ACCOUNT_SENSORS -> step = OttaiSetupStep.SENSOR
-            OttaiSetupStep.REGISTER -> step = OttaiSetupStep.SENSOR
-            else -> step = OttaiSetupStep.SENSOR
+    // Selecting a nearby device or scanning its label updates the same form.
+    val selectCode: (String) -> Unit = { id ->
+        if (showFirmware) closeFirmware()
+        cloudId = id
+        selectedDeviceVersion = ""
+        selectedAccountDevice = null
+        bleAddress = ""
+        currentMaterials = null
+        lastSerialLookup = ""
+        materialRefresh += 1
+        showStatus("")
+        if (OttaiConstants.looksLikeMac(id)) refreshAccountDevices(id)
+        openSensor()
+    }
+    val selectNearby: (String) -> Unit = { address ->
+        val id = OttaiConstants.canonicalSensorId(address)
+        if (OttaiConstants.looksLikeMac(id)) {
+            selectCode(id)
+            bleAddress = address
+            OttaiRegistry.saveDraftRecord(context, id, address, OttaiConstants.DEFAULT_DISPLAY_NAME)
         }
     }
+    val selectSaved: (OttaiSavedSensor) -> Unit = { sensor ->
+        cloudId = sensor.sensorId
+        if (signedIn) refreshAccountDevices(sensor.sensorId)
+        lastSerialLookup = ""
+        materialRefresh += 1
+        bleAddress = sensor.record.address
+        currentMaterials = sensor.materials
+        selectedDeviceVersion = sensor.materials.deviceVersion
+        showStatus("")
+        openSensor()
+    }
+    val selectAccountDevice: (OttaiCloudClient.DeviceSummary) -> Unit = { device ->
+        val id = OttaiConstants.canonicalSensorId(device.mac)
+        cloudId = id
+        cloudBindingCheckingId = ""
+        cloudBindingCheckedId = id
+        cloudBindingFailedId = ""
+        selectedDeviceVersion = device.deviceVersion
+        selectedAccountDevice = device
+        lastSerialLookup = ""
+        materialRefresh += 1
+        bleAddress = ""
+        currentMaterials = null
+        showStatus("")
+        openSensor()
+    }
+
+    val atRoot = step == OttaiSetupStep.SEARCH
+    val goBack: () -> Unit = {
+        when (step) {
+            OttaiSetupStep.SEARCH -> if (showFirmware) closeFirmware() else onDismiss()
+            OttaiSetupStep.CONNECTING, OttaiSetupStep.SUCCESS -> openSensor()
+            OttaiSetupStep.QR, OttaiSetupStep.SAVED_SENSORS, OttaiSetupStep.REGISTER -> step = OttaiSetupStep.SEARCH
+        }
+    }
+    BackHandler(onBack = goBack)
+    val view = LocalView.current
+    DisposableEffect(view, preparingSensor) {
+        val previous = view.keepScreenOn
+        if (preparingSensor) view.keepScreenOn = true
+        onDispose { if (preparingSensor) view.keepScreenOn = previous }
+    }
+
+    val onSignedIn: (String) -> Unit = {
+        accountMessage = ""
+        devices = null
+        lastSerialLookup = ""
+        signedIn = true
+        showStatus("")
+        // The request outlives its page; only a user still waiting on it is moved on, back to
+        // the page that sent them to sign in, or to the search.
+        if (step == OttaiSetupStep.SEARCH || step == OttaiSetupStep.REGISTER) {
+            step = signInReturn ?: OttaiSetupStep.SEARCH
+        }
+        signInReturn = null
+    }
+
+    if (showFirmware) OttaiFirmwareDialog(
+        cloudId, bleAddress, closeWhenIdle = restrictedLocked,
+        beforeSession = { OttaiSetupScanHold.stopPanelScans() },
+        onSessionStarted = {
+            if (it == null) nfcScanRestartKey += 1 else firmwareSession = it
+        },
+        onSessionFinished = { finished ->
+            if (firmwareSession === finished) firmwareSession = null
+        },
+        onSessionDisposed = { disposed ->
+            scope.launch {
+                disposed.closeAndAwaitRelease()
+                if (firmwareSession === disposed) firmwareSession = null
+            }
+        },
+        onSignIn = {
+            showFirmware = false
+            region = accountRegion
+            invalidateSession()
+            openSignIn()
+        },
+        onLeave = ::closeFirmware,
+    )
+
+    val selectedSensor: @Composable () -> Unit = {
+        // A start we recovered over BLE on a previous session (persisted, and carried in
+        // exported JSON) lets us recognise an already-activated sensor even when the
+        // cloud/imported materials carry no activeTime — so the button reads "reconnect",
+        // not "start warmup".
+        val canonicalSensorId = OttaiConstants.canonicalSensorId(cloudId).takeIf { it.isNotBlank() }
+        val recoveredStartMs = canonicalSensorId
+            ?.let { OttaiRegistry.loadProvisionalActiveTime(context, it) } ?: 0L
+        val activatedLifetimeMs = canonicalSensorId
+            ?.let { OttaiRegistry.loadAcceptedMaxActive(context, it) } ?: 0L
+        val materialState = ottaiMaterialState(currentMaterials, recoveredStartMs, activatedLifetimeMs)
+        val hasSensorCode = OttaiConstants.looksLikeMac(cloudId)
+        // A box serial is looked up on the account; Connect retries the lookup.
+        val needsSerialLookup = OttaiConstants.isBoxSerial(cloudId)
+        val hasMaterials = currentMaterials?.authKeys != null
+        val pendingTransfer = hasSensorCode && OttaiFirmwareSession.hasPendingTransfer(context, cloudId)
+        val canConnect = (hasSensorCode && (signedIn || hasMaterials || pendingTransfer)) || (needsSerialLookup && signedIn)
+        val cloudBindingState = ottaiCloudBindingUiState(
+            signedIn = signedIn,
+            selectedSensorId = cloudId,
+            checkingSensorId = cloudBindingCheckingId,
+            checkedSensorId = cloudBindingCheckedId,
+            failedSensorId = cloudBindingFailedId,
+            devices = devices,
+        )
+        val needsGlobalSignIn = signedIn && OttaiCloudClient.requiresGlobalSignIn(context)
+        val connectTitleRes = when {
+            pendingTransfer -> R.string.ottai_connect_saved
+            needsGlobalSignIn && !hasMaterials -> R.string.ottai_login_button
+            needsSerialLookup -> R.string.search
+            else -> R.string.ottai_connect_saved
+        }
+
+        OttaiSensorCard(
+            modifier = Modifier.padding(horizontal = ui.horizontalPadding, vertical = ui.spacerMedium),
+            sensorId = cloudId,
+            onSensorIdChange = { entered ->
+                val code = OttaiConstants.extractSetupCode(entered)
+                    ?.takeIf { OttaiConstants.looksLikeMac(it) || OttaiConstants.isBoxSerial(it) } ?: entered
+                if (code != cloudId) {
+                    if (showFirmware) closeFirmware()
+                    cloudId = code
+                    sensorEditPending = true
+                    bleAddress = ""
+                    selectedAccountDevice = null
+                    selectedDeviceVersion = ""
+                    currentMaterials = null
+                    lastSerialLookup = ""
+                    cloudBindingCheckingId = ""
+                    cloudBindingCheckedId = ""
+                    cloudBindingFailedId = ""
+                    materialLoading = OttaiConstants.isBoxSerial(code)
+                    showStatus("")
+                }
+            },
+            state = materialState,
+            loading = materialLoading,
+            signedIn = signedIn,
+            deviceVersion = currentMaterials?.deviceVersion?.takeIf { it.isNotBlank() }
+                ?: selectedDeviceVersion,
+            bindingState = cloudBindingState,
+            busy = busy,
+            canEditSensor = firmwareSession == null,
+            connecting = connecting,
+            canConnect = canConnect,
+            connectLabel = stringResource(connectTitleRes),
+            message = status.ifBlank {
+                if (needsGlobalSignIn && !hasMaterials) context.getString(R.string.ottai_global_sign_in_again) else ""
+            },
+            messageIsError = statusIsError,
+            onConnect = {
+                if (needsSerialLookup) {
+                    if (needsGlobalSignIn) requestGlobalSignIn()
+                    else {
+                        lastSerialLookup = ""
+                        materialRefresh += 1
+                    }
+                } else {
+                    startConnect(cloudId, bleAddress)
+                }
+            },
+            onImport = launchImport,
+            onSignIn = { openSignIn() },
+            onExport = if (hasMaterials && hasSensorCode) {
+                {
+                    fullModeGuard {
+                        val id = canonicalSensorId.orEmpty()
+                        exportTargetId = id
+                        exportLauncher.launch("ottai_${id}.json")
+                    }
+                }
+            } else null,
+        )
+    }
+
+    val firmwareOptions: (@Composable () -> Unit)? = if (ottaiFirmwareEntryAvailable(signedIn,
+        OttaiCloudClient.loadOtaSession(context) || OttaiCloudClient.requiresGlobalSignIn(context),
+        ottaiResolvedSetupBleAddress(context, cloudId, bleAddress) != null,
+        OttaiFirmwareSession.hasPendingSetup(context, cloudId))) ({
+        OttaiFirmwareAction(
+            onClick = {
+                fullModeGuard {
+                    val pendingWithKeys = OttaiFirmwareSession.hasPendingSetup(context, cloudId) &&
+                        OttaiRegistry.loadMaterials(context, cloudId).authKeys != null
+                    if (OttaiCloudClient.requiresGlobalSignIn(context) && !pendingWithKeys) requestGlobalSignIn()
+                    else openFirmware(ottaiResolvedSetupBleAddress(context, cloudId, bleAddress).orEmpty())
+                }
+            },
+            enabled = !busy && !materialLoading && firmwareSession == null,
+            modifier = Modifier.padding(horizontal = ui.horizontalPadding),
+        )
+    }) else null
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.ottai_setup_title)) },
-                navigationIcon = {
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.cancel))
-                    }
-                },
+            AppTopBar(
+                title = stringResource(
+                    when {
+                        step == OttaiSetupStep.SAVED_SENSORS -> R.string.ottai_saved_sensors_title
+                        step == OttaiSetupStep.REGISTER -> R.string.ottai_register_title
+                        else -> R.string.ottai_setup_title
+                    },
+                ),
+                onNavigateBack = goBack,
+                navigationContentDescription = stringResource(
+                    if (atRoot) R.string.cancel else R.string.navigate_back,
+                ),
             )
         },
     ) { padding ->
         AnimatedContent(targetState = step, modifier = Modifier.padding(padding), label = "OttaiWizard") { s ->
             when (s) {
-                OttaiSetupStep.REGISTER -> Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(ui.horizontalPadding),
-                    verticalArrangement = Arrangement.spacedBy(ui.spacerMedium),
-                ) {
-                    Text(stringResource(R.string.ottai_register_title), style = MaterialTheme.typography.titleLarge)
-                    var email by remember { mutableStateOf("") }
-                    var regCode by remember { mutableStateOf("") }
-                    var regPassword by remember { mutableStateOf("") }
-                    var profileName by remember { mutableStateOf("") }
-                    var regRequestId by remember { mutableStateOf("") }
-                    OutlinedTextField(
-                        value = email, onValueChange = { email = it.trim() },
-                        label = { Text(stringResource(R.string.ottai_email_hint)) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedButton(
-                        onClick = {
-                            busy = true; status = ""
-                            scope.launch {
-                                val rid = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        OttaiCloudClient.sendMail(
-                                            email.trim(), "SIGN_UP",
-                                            region.webBase ?: OttaiConstants.WEB_BASE_OTTAI,
-                                        )
-                                    }.onFailure { Log.w(tag, "sendMail: ${it.message}") }.getOrNull()
-                                }
-                                busy = false
-                                if (rid.isNullOrBlank()) status = context.getString(R.string.ottai_register_fail) +
-                                    OttaiCloudClient.lastError.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
-                                else { regRequestId = rid; status = context.getString(R.string.ottai_code_sent_email, email) }
-                            }
-                        },
-                        enabled = !busy && email.contains('@'),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text(stringResource(R.string.ottai_send_code)) }
-                    OutlinedTextField(
-                        value = regCode, onValueChange = { regCode = it.trim() },
-                        label = { Text(stringResource(R.string.ottai_verify_code_hint)) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = regPassword, onValueChange = { regPassword = it },
-                        label = { Text(stringResource(R.string.ottai_password_hint)) },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Text(
-                        stringResource(R.string.ottai_password_rule),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    OutlinedTextField(
-                        value = profileName, onValueChange = { profileName = it },
-                        label = { Text(stringResource(R.string.ottai_profile_hint)) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Button(
-                        onClick = {
-                            busy = true; status = ""
-                            scope.launch {
-                                val ok = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        OttaiCloudClient.signUp(
-                                            context, email.trim(), regPassword, profileName.trim(),
-                                            regRequestId, regCode.trim(),
-                                            region.webBase ?: OttaiConstants.WEB_BASE_OTTAI,
-                                        )?.accessToken?.isNotBlank() == true
-                                    }.onFailure { Log.w(tag, "signUp: ${it.message}") }.getOrDefault(false)
-                                }
-                                busy = false
-                                if (ok) { signedIn = true; step = OttaiSetupStep.SENSOR }
-                                else status = context.getString(R.string.ottai_register_fail) +
-                                    OttaiCloudClient.lastError.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
-                            }
-                        },
-                        enabled = !busy && regRequestId.isNotBlank() && regCode.isNotBlank() &&
-                            regPassword.isNotBlank() && profileName.isNotBlank(),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text(stringResource(R.string.ottai_register_button)) }
-                    if (busy) CircularProgressIndicator()
-                    if (status.isNotBlank()) Text(status, color = MaterialTheme.colorScheme.error)
-                }
+                OttaiSetupStep.REGISTER -> OttaiRegisterStep(
+                    ui = ui,
+                    region = region,
+                    onRegistered = { onSignedIn(it) },
+                    form = signInForm,
+                    scope = scope,
+                )
 
-                OttaiSetupStep.SENSOR -> {
-                    // A start we recovered over BLE on a previous session (persisted, and carried in
-                    // exported JSON) lets us recognise an already-activated sensor even when the
-                    // cloud/imported materials carry no activeTime — so the button reads "reconnect",
-                    // not "start warmup".
-                    val canonicalSensorId = OttaiConstants.canonicalSensorId(cloudId).takeIf { it.isNotBlank() }
-                    val recoveredStartMs = canonicalSensorId
-                        ?.let { OttaiRegistry.loadProvisionalActiveTime(context, it) } ?: 0L
-                    val activatedLifetimeMs = canonicalSensorId
-                        ?.let { OttaiRegistry.loadAcceptedMaxActive(context, it) } ?: 0L
-                    val materialState = ottaiMaterialState(currentMaterials, recoveredStartMs, activatedLifetimeMs)
-                    val hasSensorCode = OttaiConstants.looksLikeMac(cloudId)
-                    val hasMaterials = currentMaterials?.authKeys != null
-                    val canConnect = hasSensorCode && (signedIn || hasMaterials)
-                    val connectTitleRes = when (materialState) {
-                        OttaiMaterialState.READY_TO_ACTIVATE -> R.string.ottai_connect_activate
-                        OttaiMaterialState.EXPIRED -> R.string.ottai_connect_expired
-                        else -> R.string.ottai_connect_saved
-                    }
+                OttaiSetupStep.SAVED_SENSORS -> OttaiSavedSensorsStep(
+                    ui = ui,
+                    saved = savedSensors,
+                    connectedAddresses = connectedAddresses,
+                    signedIn = signedIn,
+                    accountDevices = devices,
+                    accountLoading = devicesLoading,
+                    accountFailure = accountDevicesFailure,
+                    enabled = !busy && !materialLoading,
+                    unbindTarget = { id ->
+                        if (signedIn && !devicesLoading) ottaiActiveCloudUnbindTarget(id, devices) else null
+                    },
+                    onSelectSaved = selectSaved,
+                    onExport = { sensor ->
+                        fullModeGuard {
+                            exportTargetId = sensor.sensorId
+                            exportLauncher.launch("ottai_${sensor.sensorId}.json")
+                        }
+                    },
+                    onDelete = { sensor -> fullModeGuard { pendingDelete = sensor } },
+                    onSelectAccountDevice = selectAccountDevice,
+                    onUnbind = { pendingCloudUnbind = it },
+                    onImport = launchImport,
+                    onRefreshAccount = { refreshAccountDevices(cloudId) },
+                    onSignIn = { openSignIn() },
+                )
 
-                    val startConnect: (String) -> Unit = startConnect@{ mac ->
-                        if (busy || materialLoading) return@startConnect
-                        val canonical = OttaiConstants.canonicalSensorId(mac)
-                        cloudId = canonical
-                        busy = true; status = ""
-                        materialLoading = false
-                        scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    val selected = selectedAccountDevice?.takeIf {
-                                        OttaiConstants.matchesCanonicalOrKnownNativeAlias(it.mac, canonical)
-                                    }
-                                    val fetched = fetchOttaiMaterials(
-                                        context,
-                                        canonical,
-                                        selected?.deviceVersion ?: selectedDeviceVersion,
-                                        selected?.bindTime ?: 0L,
-                                    )
-                                    if (fetched.materials == null) return@runCatching fetched to false
-                                    val explicitBle = OttaiConstants.normalizeBleAddress(bleAddress, allowPlain = false)
-                                    val connected = connectOttaiSensor(
-                                        context,
-                                        canonical,
-                                        explicitBle,
-                                        activate = materialState == OttaiMaterialState.READY_TO_ACTIVATE,
-                                    )
-                                    fetched to connected
-                                }.onFailure { Log.w(tag, "connect: ${it.message}") }.getOrNull()
-                            }
-                            busy = false
-                            val materials = result?.first?.materials
-                            if (result?.second == true && materials != null) {
-                                currentMaterials = materials
-                                if (materials.deviceVersion.isNotBlank()) selectedDeviceVersion = materials.deviceVersion
-                                savedRefresh += 1
-                                step = OttaiSetupStep.CONNECTING
-                            } else if (materials != null) {
-                                // Materials in hand and the connect still refused: that is a local
-                                // registry failure, so the fetch message's offline routes would
-                                // not help.
-                                status = context.getString(R.string.ottai_connect_saved_fail)
-                            } else {
-                                status = ottaiMaterialFailureMessage(context, result?.first?.failure)
-                            }
+                OttaiSetupStep.SEARCH -> {
+                    // A binding nothing here accounts for blocks the next activation
+                    // (AppUser_AlreadyBinding), so it is the first thing to sort out.
+                    val unusedBindings = remember(devices, signedIn) {
+                        if (!signedIn) {
+                            emptyList()
+                        } else {
+                            ottaiUnusedCloudBindings(
+                                devices,
+                                OttaiRegistry.persistedRecords(context).map { it.sensorId },
+                            )
                         }
                     }
-
-                    val armNfcRead: () -> Unit = {
-                        status = context.getString(R.string.ottai_nfc_dump_armed)
-                        OttaiNfc.armForSetup()
-                    }
-
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(ui.horizontalPadding),
-                        verticalArrangement = Arrangement.spacedBy(ui.spacerMedium),
-                    ) {
-                        if (signedIn) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        stringResource(R.string.ottai_already_signed_in),
-                                        style = MaterialTheme.typography.bodyLarge,
-                                    )
-                                    // Prefer the login the user typed; fall back to the numeric userId
-                                    // for sessions signed in before the login was persisted.
-                                    val signedInLogin = remember(signedIn) {
-                                        OttaiRegistry.loadAccountLogin(context)
-                                            .ifBlank { OttaiRegistry.loadUserId(context) }
-                                    }
-                                    if (signedInLogin.isNotBlank()) Text(
-                                        stringResource(R.string.ottai_account_id, signedInLogin),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                TextButton(onClick = {
-                                    scope.launch {
+                    OttaiSearchStep(
+                        ui = ui,
+                        restartKey = nfcScanRestartKey,
+                        enabled = !busy && !materialLoading && firmwareSession == null,
+                        scanPaused = discoveryPaused,
+                        selectedSensor = selectedSensor,
+                        scrollRequest = searchScrollRequest,
+                        focusSelectedSensor = focusSelectedSensor,
+                        onAddressSelected = selectNearby,
+                        onScanQr = {
+                            if (showFirmware) closeFirmware()
+                            step = OttaiSetupStep.QR
+                        },
+                        header = {
+                            OttaiAccountCard(
+                                signedIn = signedIn,
+                                accountLogin = accountLogin,
+                                accountRegion = accountRegion,
+                                region = region,
+                                onRegionChange = { region = it },
+                                message = accountMessage,
+                                form = signInForm,
+                                onSignedIn = { onSignedIn(it) },
+                                signOutEnabled = !busy && firmwareSession == null,
+                                onSignOut = {
+                                    if (!busy && firmwareSession == null) scope.launch {
+                                        if (showFirmware) closeFirmware()
                                         withContext(Dispatchers.IO) { OttaiCloudClient.logout(context) }
                                         signedIn = false
                                         devices = null
-                                        status = ""
+                                        accountMessage = ""
+                                        showStatus("")
                                     }
-                                }) { Text(stringResource(R.string.ottai_sign_out)) }
-                            }
-                        }
-
-                        OttaiBleScanPanel(
-                            ui = ui,
-                            selectedAddress = bleAddress,
-                            restartKey = nfcScanRestartKey,
-                            onAddressSelected = { address ->
-                                bleAddress = address
-                                val id = OttaiConstants.canonicalSensorId(address)
-                                if (OttaiConstants.looksLikeMac(id)) {
-                                    val shouldRefresh = id != cloudId || currentMaterials?.authKeys == null
-                                    cloudId = id
-                                    selectedDeviceVersion = ""
-                                    lastAutoFetchId = ""
-                                    if (shouldRefresh) materialRefresh += 1
-                                }
-                                status = context.getString(R.string.ottai_ble_scan_selected, address)
-                            },
-                        )
-
-                        if (!signedIn) {
-                            Text(stringResource(R.string.ottai_login_title), style = MaterialTheme.typography.titleMedium)
-                            ConnectedButtonGroup(
-                                options = OttaiRegion.entries.toList(),
-                                selectedOption = region,
-                                onOptionSelected = {
-                                    region = it
-                                    status = ""
-                                    smsStatus = ""
-                                    smsStatusIsError = false
                                 },
-                                label = { r -> Text(stringResource(r.labelRes)) },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            val useSms = region.usesSms
-                            val cnPhone = phone.takeIf { useSms }?.let(::normalizeOttaiCnPhone)
-                            OutlinedTextField(
-                                value = phone,
-                                onValueChange = { value ->
-                                    val next = if (useSms) value.filter(Char::isDigit).take(11) else value.trim()
-                                    if (next != phone && useSms) {
-                                        requestId = ""
-                                        code = ""
-                                        smsStatus = ""
-                                        smsStatusIsError = false
-                                    }
-                                    phone = next
-                                },
-                                label = { Text(stringResource(if (useSms) R.string.ottai_phone_hint else R.string.ottai_account_hint)) },
-                                isError = useSms && phone.isNotBlank() && cnPhone == null,
-                                prefix = if (useSms) { { Text("+86") } } else null,
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = if (useSms) KeyboardType.Phone else KeyboardType.Email,
+                                onRegister = { step = OttaiSetupStep.REGISTER },
+                                scope = scope,
+                                modifier = Modifier.padding(
+                                    start = ui.horizontalPadding,
+                                    end = ui.horizontalPadding,
+                                    top = 8.dp,
                                 ),
-                                modifier = Modifier.fillMaxWidth(),
                             )
-                            if (!useSms) Text(
-                                stringResource(R.string.ottai_account_note),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-
-                            if (useSms) {
-                                OutlinedButton(
-                                    onClick = {
-                                        val normalizedPhone = cnPhone ?: return@OutlinedButton
-                                        busy = true
-                                        smsStatus = ""
-                                        smsStatusIsError = false
-                                        scope.launch {
-                                            val rid = withContext(Dispatchers.IO) {
-                                                runCatching { OttaiCloudClient.requestSmsCode(context, normalizedPhone) }
-                                                    .onFailure { Log.w(tag, "smsCode: ${it.message}") }.getOrNull()
-                                            }
-                                            busy = false
-                                            if (rid.isNullOrBlank()) {
-                                                smsStatusIsError = true
-                                                smsStatus = context.getString(R.string.ottai_login_fail) +
-                                                    OttaiCloudClient.lastError.takeIf { it.isNotBlank() }
-                                                        ?.let { "\n$it" }.orEmpty()
-                                            } else {
-                                                requestId = rid
-                                                code = ""
-                                                smsStatus = context.getString(R.string.ottai_code_sent, rid.takeLast(6))
-                                            }
-                                        }
-                                    },
-                                    enabled = !busy && cnPhone != null,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) { Text(stringResource(R.string.ottai_send_code)) }
-                                OutlinedTextField(
-                                    value = code,
-                                    onValueChange = { code = it.trim() },
-                                    label = { Text(stringResource(R.string.ottai_code_hint)) },
-                                    singleLine = true,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                    modifier = Modifier.fillMaxWidth(),
+                            unusedBindings.forEach { binding ->
+                                OttaiUnusedBindingCard(
+                                    sensorId = OttaiConstants.canonicalSensorId(binding.mac),
+                                    enabled = !busy && !devicesLoading && firmwareSession == null,
+                                    onUnbind = { pendingCloudUnbind = binding },
+                                    modifier = Modifier.padding(
+                                        start = ui.horizontalPadding,
+                                        end = ui.horizontalPadding,
+                                        top = ui.spacerMedium,
+                                    ),
                                 )
-                                if (smsStatus.isNotBlank()) {
-                                    Text(
-                                        text = smsStatus,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = if (smsStatusIsError) {
-                                            MaterialTheme.colorScheme.error
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
-                                    )
-                                }
-                                Button(
-                                    onClick = {
-                                        val normalizedPhone = cnPhone ?: return@Button
-                                        busy = true
-                                        smsStatus = ""
-                                        smsStatusIsError = false
-                                        scope.launch {
-                                            val ok = withContext(Dispatchers.IO) {
-                                                runCatching { OttaiCloudClient.smsLogin(context, normalizedPhone, code, requestId)?.ok == true }
-                                                    .onFailure { Log.w(tag, "smsLogin: ${it.message}") }.getOrDefault(false)
-                                            }
-                                            busy = false
-                                            if (ok) {
-                                                OttaiRegistry.saveAccountLogin(context, phone.trim())
-                                                smsStatus = ""
-                                                signedIn = true
-                                            } else {
-                                                smsStatusIsError = true
-                                                smsStatus = context.getString(R.string.ottai_login_fail) +
-                                                    OttaiCloudClient.lastError.takeIf { it.isNotBlank() }
-                                                        ?.let { "\n$it" }.orEmpty() +
-                                                    context.getString(
-                                                        R.string.ottai_login_request_suffix,
-                                                        requestId.takeLast(6),
-                                                    )
-                                            }
-                                        }
-                                    },
-                                    enabled = !busy && code.isNotBlank() && requestId.isNotBlank(),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) { Text(stringResource(R.string.ottai_login_button)) }
-                            } else {
-                                OutlinedTextField(
-                                    value = password,
-                                    onValueChange = { password = it },
-                                    label = { Text(stringResource(R.string.ottai_password_hint)) },
-                                    singleLine = true,
-                                    visualTransformation = PasswordVisualTransformation(),
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                                    modifier = Modifier.fillMaxWidth(),
+                            }
+                        },
+                        nfcHint = if (nfcWakeListening) {
+                            {
+                                OttaiNfcHintRow(
+                                    state = nfcWake,
+                                    modifier = Modifier.padding(horizontal = ui.horizontalPadding),
                                 )
-                                Button(
-                                    onClick = {
-                                        busy = true; status = ""
-                                        scope.launch {
-                                            val ok = withContext(Dispatchers.IO) {
-                                                runCatching {
-                                                    val id = phone.trim()
-                                                    val wb = region.webBase
-                                                    val r = if (wb != null && id.contains('@'))
-                                                        OttaiCloudClient.mailLogin(context, id, password, wb)
-                                                    else
-                                                        OttaiCloudClient.passwordLogin(context, id, password, region.base)
-                                                    r?.ok == true
-                                                }.onFailure { Log.w(tag, "passwordLogin: ${it.message}") }.getOrDefault(false)
-                                            }
-                                            busy = false
-                                            if (ok) { OttaiRegistry.saveAccountLogin(context, phone.trim()); signedIn = true }
-                                            else status = context.getString(R.string.ottai_login_fail) +
-                                                OttaiCloudClient.lastError.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
-                                        }
-                                    },
-                                    enabled = !busy && phone.isNotBlank() && password.isNotBlank(),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) { Text(stringResource(R.string.ottai_login_button)) }
                             }
-
-                            if (region.webBase != null && !region.usesSms) {
-                                TextButton(
-                                    onClick = { status = ""; step = OttaiSetupStep.REGISTER },
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) { Text(stringResource(R.string.ottai_register_cta)) }
+                        } else null,
+                        footer = {
+                            firmwareOptions?.invoke()
+                            Column(
+                                modifier = Modifier.padding(
+                                    start = ui.horizontalPadding,
+                                    end = ui.horizontalPadding,
+                                    top = ui.spacerMedium,
+                                    bottom = ui.spacerMedium,
+                                ),
+                            ) {
+                                SettingsItem(
+                                    title = stringResource(R.string.ottai_saved_sensors_title),
+                                    subtitle = ottaiSavedSensorsSummary(savedSensors.size),
+                                    icon = Symbols.KeyFilled,
+                                    iconTint = MaterialTheme.colorScheme.secondary,
+                                    position = CardPosition.SINGLE,
+                                    onClick = if (!busy && firmwareSession == null) ({
+                                        if (showFirmware) closeFirmware()
+                                        step = OttaiSetupStep.SAVED_SENSORS
+                                    }) else null,
+                                )
                             }
-                        }
-
-                        OttaiSensorMaterialCard(
-                            cloudId = cloudId,
-                            onCloudIdChange = {
-                                val next = OttaiConstants.extractMacFromQr(it) ?: it.trim()
-                                if (next != cloudId) {
-                                    cloudId = next
-                                    selectedDeviceVersion = ""
-                                    lastAutoFetchId = ""
-                                }
-                            },
-                            materials = currentMaterials,
-                            state = materialState,
-                            loading = materialLoading,
-                            enabled = !busy && !materialLoading,
-                            onImport = { importLauncher.launch(arrayOf("application/json", "text/*", "*/*")) },
-                            onExport = { exportLauncher.launch("ottai_${OttaiConstants.canonicalSensorId(cloudId)}.json") },
-                        )
-
-
-
-                        OttaiInlineQrScannerCard(
-                            modifier = Modifier.fillMaxWidth().height(180.dp),
-                            onScanResult = { raw ->
-                                OttaiConstants.extractMacFromQr(raw)?.let {
-                                    val shouldRefresh = it != cloudId || currentMaterials?.authKeys == null
-                                    cloudId = it
-                                    selectedDeviceVersion = ""
-                                    lastAutoFetchId = ""
-                                    if (shouldRefresh) materialRefresh += 1
-                                }
-                                true
-                            },
-                        )
-                        Button(
-                            onClick = { startConnect(cloudId) },
-                            enabled = !busy && !materialLoading && canConnect,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(stringResource(connectTitleRes))
-                        }
-                        HorizontalDivider()
-                        if (busy) CircularProgressIndicator()
-                        if (status.isNotBlank()) Text(status)
-
-                        if (signedIn) {
-                            SettingsItem(
-                                title = stringResource(R.string.ottai_account_sensors_title),
-                                subtitle = null,
-                                showArrow = true,
-                                icon = Icons.Default.Cloud,
-                                iconTint = MaterialTheme.colorScheme.primary,
-                                onClick = if (!busy) ({ step = OttaiSetupStep.ACCOUNT_SENSORS }) else null,
-                            )
-                        }
-
-                        OutlinedButton(
-                            onClick = armNfcRead,
-                            enabled = !busy && !materialLoading,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(Icons.Default.Nfc, contentDescription = null)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(stringResource(R.string.ottai_nfc_dump))
-                        }
-                    }
-                }
-
-                OttaiSetupStep.ACCOUNT_SENSORS -> Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(ui.horizontalPadding),
-                    verticalArrangement = Arrangement.spacedBy(ui.spacerMedium),
-                ) {
-                    Text(stringResource(R.string.ottai_account_sensors_title), style = MaterialTheme.typography.titleLarge)
-                    Text(
-                        stringResource(R.string.ottai_account_sensors_desc),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        },
                     )
-                    val savedIds = savedSensors.map { it.sensorId }.toSet()
-                    if (savedSensors.isNotEmpty()) {
-                        Text(stringResource(R.string.ottai_saved_credentials_title), style = MaterialTheme.typography.titleMedium)
-                        savedSensors.forEach { rec ->
-                            OttaiSensorRow(
-                                title = rec.displayName.ifBlank { OttaiConstants.macWithColons(rec.sensorId) },
-                                subtitle = stringResource(R.string.ottai_sensor_saved) + " · " + rec.sensorId,
-                                active = true,
-                                enabled = !busy,
-                                onClick = {
-                                    cloudId = rec.sensorId
-                                    lastAutoFetchId = ""
-                                    materialRefresh += 1
-                                    bleAddress = rec.address
-                                    currentMaterials = OttaiRegistry.loadMaterials(context, rec.sensorId)
-                                    selectedDeviceVersion = currentMaterials?.deviceVersion.orEmpty()
-                                    status = context.getString(R.string.ottai_selected_sensor, rec.sensorId)
-                                    step = OttaiSetupStep.SENSOR
-                                },
-                            )
-                            HorizontalDivider()
-                        }
-                    }
-                    if (signedIn) {
-                        if (devicesLoading) Row(
-                            modifier = Modifier.fillMaxWidth().padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            CircularProgressIndicator()
-                            Text(stringResource(R.string.ottai_sensors_loading), style = MaterialTheme.typography.bodyMedium)
-                        }
-                        (devices ?: emptyList())
-                            .filter { OttaiConstants.canonicalSensorId(it.mac) !in savedIds }
-                            .forEach { d ->
-                                val cid = OttaiConstants.canonicalSensorId(d.mac)
-                                OttaiSensorRow(
-                                    title = d.serialNo.ifBlank { OttaiConstants.macWithColons(cid) },
-                                    subtitle = stringResource(
-                                        if (d.isActive) R.string.ottai_sensor_active else R.string.ottai_sensor_past,
-                                    ) + " · " + cid,
-                                    active = d.isActive,
-                                    enabled = !busy,
-                                    onClick = {
-                                        cloudId = cid
-                                        selectedDeviceVersion = d.deviceVersion
-                                        selectedAccountDevice = d
-                                        lastAutoFetchId = ""
-                                        materialRefresh += 1
-                                        bleAddress = ""
-                                        currentMaterials = null
-                                        status = context.getString(R.string.ottai_selected_sensor, cid)
-                                        step = OttaiSetupStep.SENSOR
-                                    },
-                                )
-                                HorizontalDivider()
-                            }
-                        if (!devicesLoading && (devices ?: emptyList()).isEmpty()) {
-                            Text(
-                                stringResource(R.string.ottai_no_account_sensors),
-                                modifier = Modifier.padding(16.dp),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    } else {
-                        Text(
-                            stringResource(R.string.ottai_account_sensors_need_login),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
                 }
+
+                OttaiSetupStep.QR -> OttaiQrStep(
+                    ui = ui,
+                    onScanned = { raw ->
+                        val scanned = OttaiConstants.extractSetupCode(raw)
+                            ?.takeIf { OttaiConstants.looksLikeMac(it) || OttaiConstants.isBoxSerial(it) }
+                        scanned?.let(selectCode)
+                        scanned != null
+                    },
+                )
+
 
                 OttaiSetupStep.CONNECTING -> {
                     var connectionStatus by remember(cloudId) {
@@ -1113,6 +1488,22 @@ fun OttaiSetupWizard(
                     LaunchedEffect(cloudId) {
                         val canonical = OttaiConstants.canonicalSensorId(cloudId)
                         while (true) {
+                            if (currentMaterials?.authKeys == null) {
+                                val fetched = withContext(Dispatchers.IO) {
+                                    OttaiRegistry.loadMaterials(context, canonical)
+                                        .takeIf { it.authKeys != null }
+                                }
+                                if (fetched != null) {
+                                    currentMaterials = fetched
+                                    if (fetched.deviceVersion.isNotBlank()) {
+                                        selectedDeviceVersion = fetched.deviceVersion
+                                    }
+                                    savedRefresh += 1
+                                    showStatus("")
+                                    openSensor()
+                                    break
+                                }
+                            }
                             val manager = SensorBluetooth.gattcallbacks
                                 .filterIsInstance<OttaiBleManager>()
                                 .firstOrNull { it.matchesManagedSensorId(canonical) }
@@ -1131,6 +1522,7 @@ fun OttaiSetupWizard(
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         SensorSetupConnectingScreen(
                             ui = ui,
+                            sensor = SensorType.OTTAI,
                             sensorLabel = cloudId.ifBlank { null },
                             supportingText = connectionStatus,
                         )
@@ -1140,7 +1532,7 @@ fun OttaiSetupWizard(
                 OttaiSetupStep.SUCCESS -> {
                     LaunchedScreenComplete(onComplete)
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        SensorSetupSuccessScreen(ui = ui, sensorLabel = cloudId.ifBlank { null })
+                        SensorSetupSuccessScreen(ui = ui, sensor = SensorType.OTTAI, sensorLabel = cloudId.ifBlank { null })
                     }
                 }
             }
@@ -1157,146 +1549,45 @@ fun OttaiSettingsScreen(navController: NavController) {
     )
 }
 
-@Composable
-private fun OttaiSensorRow(
-    title: String,
-    subtitle: String,
-    active: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
-) {
-    ListItem(
-        headlineContent = { Text(title) },
-        supportingContent = { Text(subtitle) },
-        leadingContent = {
-            Icon(
-                Icons.Default.Bluetooth,
-                contentDescription = null,
-                tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        },
-        modifier = Modifier.clickable(enabled = enabled, onClick = onClick),
+/** Setup-panel scanners. Stopped before the driver starts the managed scan. */
+private object OttaiSetupScanHold {
+    private val open = java.util.Collections.newSetFromMap(
+        java.util.WeakHashMap<BleDeviceScanner, Boolean>(),
     )
-}
 
-@Composable
-private fun OttaiSensorMaterialCard(
-    cloudId: String,
-    onCloudIdChange: (String) -> Unit,
-    materials: OttaiRegistry.DeviceMaterials?,
-    state: OttaiMaterialState,
-    loading: Boolean,
-    enabled: Boolean,
-    onImport: () -> Unit,
-    onExport: () -> Unit,
-) {
-    val titleRes = when (state) {
-        OttaiMaterialState.MISSING -> R.string.ottai_materials_missing_title
-        OttaiMaterialState.PARTIAL -> R.string.ottai_materials_partial_title
-        OttaiMaterialState.READY_TO_ACTIVATE -> R.string.ottai_state_not_activated
-        OttaiMaterialState.WARMING_UP -> R.string.ottai_state_warmup
-        OttaiMaterialState.ACTIVE -> R.string.ottai_state_active
-        OttaiMaterialState.EXPIRED -> R.string.ottai_state_expired
+    fun track(scanner: BleDeviceScanner) {
+        synchronized(open) { open.add(scanner) }
     }
-    val ready = materials?.authKeys != null
-    val canonical = OttaiConstants.canonicalSensorId(cloudId)
-    val canExport = ready && OttaiConstants.looksLikeMac(canonical)
 
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            OutlinedTextField(
-                value = cloudId,
-                onValueChange = onCloudIdChange,
-                label = { Text(stringResource(R.string.ottai_sensor_mac_hint)) },
-                singleLine = true,
-                enabled = enabled,
-                modifier = Modifier.fillMaxWidth(),
-            )
+    fun untrack(scanner: BleDeviceScanner) {
+        synchronized(open) { open.remove(scanner) }
+    }
 
-            if (loading) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    CircularProgressIndicator()
-                    Text(
-                        stringResource(R.string.ottai_materials_loading),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                return@Column
-            }
-
-            if (canonical.isNotBlank() || materials != null) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        stringResource(titleRes),
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                    if (!materials?.deviceVersion.isNullOrBlank()) {
-                        Text(
-                            stringResource(R.string.ottai_device_version_label, materials?.deviceVersion.orEmpty()),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-
-//
-            if (ready) {
-                Text(stringResource(R.string.ottai_import_export_title), style = MaterialTheme.typography.titleSmall)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = onExport,
-                        enabled = enabled && canExport,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(Icons.Default.FileUpload, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(stringResource(R.string.export))
-                    }
-                    OutlinedButton(
-                        onClick = onImport,
-                        enabled = enabled,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(Icons.Default.FileDownload, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(stringResource(R.string.ottai_credentials_replace))
-                    }
-                }
-            } else {
-                OutlinedButton(
-                    onClick = onImport,
-                    enabled = enabled,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Default.FileDownload, contentDescription = null)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(stringResource(R.string.ottai_credentials_import))
-                }
-            }
-        }
+    fun stopPanelScans() {
+        val scanners = synchronized(open) { open.toList() }
+        scanners.forEach { it.stopScan() }
     }
 }
 
+/**
+ * The search, laid out like every other sensor search here (AiDex, MQ, Anytime): the wavy bar
+ * while the radio listens, "Searching for sensors…" with QR scanning, then nearby devices.
+ * Account, search, ID entry, the selected sensor and secondary actions share one scrolling list.
+ */
 @Composable
-private fun OttaiBleScanPanel(
+private fun OttaiSearchStep(
     ui: WizardUiMetrics,
-    selectedAddress: String,
     restartKey: Int,
+    enabled: Boolean,
+    scanPaused: Boolean,
+    selectedSensor: (@Composable () -> Unit)?,
+    scrollRequest: Int,
+    focusSelectedSensor: Boolean,
     onAddressSelected: (String) -> Unit,
+    onScanQr: () -> Unit,
+    header: @Composable ColumnScope.() -> Unit,
+    nfcHint: (@Composable () -> Unit)?,
+    footer: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
     val scanner = rememberBleScanner()
@@ -1341,8 +1632,22 @@ private fun OttaiBleScanPanel(
         }
     }
 
-    DisposableEffect(scanPermissionGranted, bluetoothEnabled, scanRetryKey, restartKey) {
-        if (!scanPermissionGranted || !bluetoothEnabled) {
+    // Leaving the panel stops the panel scanner and only then starts the managed scan. The stop
+    // is done here, not left to the scan effect's own dispose: sibling dispose order is not part
+    // of the DisposableEffect contract. stopScan() is idempotent. Retry and NFC do not dispose
+    // this effect.
+    DisposableEffect(Unit) {
+        onDispose {
+            scanner.stopScan()
+            OttaiSetupScanHold.untrack(scanner)
+            if (SensorBluetooth.gattcallbacks.isNotEmpty() && !SensorBluetooth.scanActiveOrPending()) {
+                SensorBluetooth.blueone?.scanStarter(0L)
+            }
+        }
+    }
+
+    DisposableEffect(scanPermissionGranted, bluetoothEnabled, scanRetryKey, restartKey, scanPaused) {
+        if (scanPaused || !scanPermissionGranted || !bluetoothEnabled) {
             scanner.stopScan()
             scanStats = emptyMap()
             scanActive = false
@@ -1351,14 +1656,18 @@ private fun OttaiBleScanPanel(
 
         scanError = null
         scanActive = true
-        // The managed scan owns the same five startScan() calls per 30s that the platform allows
-        // the whole app, and it reconnects an added sensor the instant it advertises. Both are
-        // reasons this panel can legitimately see nothing; record them so a trace can say which.
+        // One scanner for the app. A second startScan while the managed one is flagged active
+        // spends the platform quota and can be the start the platform drops, while scanStarter
+        // keeps skipping because the flag stays set. Stop the managed scan for this window.
+        if (SensorBluetooth.scanActiveOrPending()) {
+            Log.i(OTTAI_SCAN_LOG, "stopping managed scan before the setup scanner")
+            SensorBluetooth.blueone?.stopScan(false)
+        }
         Log.i(
             OTTAI_SCAN_LOG,
-            "scan start filter=181f duration=${OTTAI_SCAN_DURATION_MS}ms " +
-                "managedScan=${SensorBluetooth.scanActiveOrPending()}",
+            "scan start filter=181f managedScan=${SensorBluetooth.scanActiveOrPending()}",
         )
+        OttaiSetupScanHold.track(scanner)
         scanner.startScan(
             serviceUuids = listOf(OttaiConstants.SERVICE_CGM),
             onResult = { result ->
@@ -1407,244 +1716,145 @@ private fun OttaiBleScanPanel(
                 }
             },
         )
-        onDispose { scanner.stopScan() }
-    }
-
-    LaunchedEffect(scanPermissionGranted, bluetoothEnabled, scanRetryKey, restartKey) {
-        if (scanPermissionGranted && bluetoothEnabled) {
-            delay(OTTAI_SCAN_DURATION_MS)
-            scanActive = false
+        onDispose {
             scanner.stopScan()
-            Log.i(
-                OTTAI_SCAN_LOG,
-                "scan done addresses=${scanStats.size} " +
-                    "stable=${scanStats.values.count { it.isStableOfficialCandidate }}",
-            )
+            OttaiSetupScanHold.untrack(scanner)
         }
     }
 
     // Sensors this app already manages. A connected peripheral stops advertising, and the
     // driver's managed scan reconnects an added sensor within a second of every drop — so the
-    // scan below is guaranteed to come up empty for exactly the sensors the user is surest are
-    // there. Poll the registry and the live GATT list instead of reading them once: an address
-    // added or connected while this panel is open has to appear without a wizard restart.
-    var knownRefresh by remember { mutableStateOf(0) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(OTTAI_KNOWN_SENSOR_REFRESH_MS)
-            knownRefresh += 1
-        }
-    }
-    val knownSensors = remember(restartKey, scanRetryKey, knownRefresh) {
-        val connected = connectedBleAddresses(context)
+    // scan comes up empty for exactly the sensors the user is surest are there. They are kept
+    // out of this list and live under Saved sensors, pinned below it.
+    val knownAddresses = remember(restartKey, scanRetryKey) {
         OttaiRegistry.persistedRecords(context)
-            .filter { it.address.isNotBlank() }
-            .map { OttaiKnownSensor(it, it.address.uppercase() in connected) }
+            .mapNotNull { it.address.takeIf(String::isNotBlank)?.uppercase() }
+            .toSet()
     }
-    val knownAddresses = knownSensors.map { it.record.address.uppercase() }.toSet()
+    // Every hit is listed (the scan already asks for the CGM service); likely Ottai first.
+    // The official scanner's -70 dBm rule ranks, never hides: an Ottai transmitter worn under
+    // clothing routinely sits below it, and hiding it made it look like no sensor at all.
+    val devices = scanStats.values
+        .filter { it.candidate.address.uppercase() !in knownAddresses }
+        .sortedWith(
+            compareByDescending<OttaiScanStats> { if (it.isStableOfficialCandidate) 1 else 0 }
+                .thenByDescending { if (it.candidate.isLikelyOttai) 1 else 0 }
+                .thenByDescending { it.bestRssi },
+        )
+    val scanBlocked = !scanPermissionGranted || !bluetoothEnabled || scanError != null
 
-    val scanOrder = compareByDescending<OttaiScanStats> { if (it.candidate.isLikelyOttai) 1 else 0 }
-        .thenByDescending { if (it.candidate.isPossibleCgm) 1 else 0 }
-        .thenByDescending { it.bestRssi }
-    val unknownHits = scanStats.values.filter { it.candidate.address.uppercase() !in knownAddresses }
-    val stableDevices = unknownHits
-        .filter { it.isStableOfficialCandidate }
-        .sortedWith(scanOrder)
-        .take(8)
-    // Advertisers we really did see but the official -70 dBm rule rejects. Hiding them outright
-    // made a sensor under a sleeve indistinguishable from no sensor at all; demote instead.
-    val weakDevices = unknownHits
-        .filterNot { it.isStableOfficialCandidate }
-        .sortedWith(scanOrder)
-        .take(4)
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        if (scanActive) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                stringResource(R.string.ottai_ble_scan_title),
-                modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.titleMedium,
-            )
-            OutlinedButton(
-                onClick = {
-                    scanStats = emptyMap()
-                    scanError = null
-                    scanPermissionGranted = hasBleScanPermissions(context)
-                    bluetoothEnabled = scanner.isBluetoothEnabled()
-                    scanRetryKey += 1
+    val searchHeader: @Composable ColumnScope.() -> Unit = {
+        SensorWizardHero(
+            SensorType.OTTAI,
+            modifier = Modifier.padding(horizontal = ui.horizontalPadding, vertical = ui.spacerSmall),
+            compact = rememberSensorHeroCompact(sharesScreen = true),
+            // China and Syai sensors are woken by the phone's NFC; Global pairs straight away.
+            companion = if (nfcHint != null) HeroCompanion.NFC else null,
+        )
+        header()
+        Spacer(Modifier.height(ui.spacerMedium))
+        // The wave belongs to the search, so it runs right above it, under the account card.
+        if (scanActive) LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+        if (!scanPaused) {
+            // QR is the other way to find the sensor, so it sits with the search.
+            AdaptiveTrailingRow(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = ui.horizontalPadding),
+                // The text button's own padding is the gap.
+                spacing = 0.dp,
+                trailingContent = {
+                    TextButton(
+                        onClick = onScanQr,
+                        enabled = enabled,
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.TextButtonContentPadding,
+                    ) {
+                        Icon(Symbols.QrCodeScannerFilled, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.scan_qr_button))
+                    }
                 },
             ) {
-                Text(stringResource(R.string.search_bluetooth))
+                Text(stringResource(R.string.ottai_searching_sensors), style = MaterialTheme.typography.titleMedium)
             }
+            nfcHint?.invoke()
         }
-        if (!scanPermissionGranted || !bluetoothEnabled || scanError != null) {
-            val messageRes = when {
-                !scanPermissionGranted && Build.VERSION.SDK_INT >= 31 -> R.string.turn_on_nearby_devices_permission
-                !scanPermissionGranted -> R.string.turn_on_location_permission
-                !bluetoothEnabled || scanError is BleDeviceScanner.ScanStartError.BluetoothDisabled -> R.string.bluetooth_is_turned_off
-                else -> R.string.nobluetooth
-            }
-            Text(
-                text = stringResource(messageRes),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Button(
-                onClick = {
-                    when {
-                        !scanPermissionGranted -> requestScanPermission()
-                        !bluetoothEnabled || scanError is BleDeviceScanner.ScanStartError.BluetoothDisabled -> {
-                            enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
-                        }
-                        else -> {
-                            scanError = null
-                            scanPermissionGranted = hasBleScanPermissions(context)
-                            bluetoothEnabled = scanner.isBluetoothEnabled()
-                            scanRetryKey += 1
-                        }
-                    }
-                },
-                modifier = Modifier.height(ui.buttonHeight),
+        if (!scanPaused && scanBlocked) {
+            Spacer(Modifier.height(ui.spacerMedium))
+            Card(
+                modifier = Modifier
+                    .padding(horizontal = ui.horizontalPadding)
+                    .fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
             ) {
-                val buttonRes = when {
-                    !scanPermissionGranted -> R.string.permission
-                    !bluetoothEnabled || scanError is BleDeviceScanner.ScanStartError.BluetoothDisabled -> R.string.enable_bluetooth
-                    else -> R.string.search_bluetooth
-                }
-                Text(stringResource(buttonRes))
-            }
-        } else {
-            // Sensors the app already owns come first: they are the ones a user is looking for,
-            // and the scan structurally cannot return them.
-            if (knownSensors.isNotEmpty()) {
-                Text(
-                    stringResource(R.string.ottai_ble_scan_registered_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Column {
-                    knownSensors.forEach { known ->
-                        val record = known.record
-                        val selected = selectedAddress.equals(record.address, ignoreCase = true)
-                        val stateRes = if (known.connected) {
-                            R.string.ottai_ble_scan_connected
-                        } else {
-                            R.string.ottai_ble_scan_registered
-                        }
-                        ListItem(
-                            headlineContent = {
-                                Text(record.displayName.ifBlank { record.sensorId })
-                            },
-                            supportingContent = {
-                                Text("${stringResource(stateRes)} · ${record.address}")
-                            },
-                            leadingContent = {
-                                Icon(
-                                    Icons.Default.Bluetooth,
-                                    contentDescription = null,
-                                    tint = if (selected || known.connected) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                )
-                            },
-                            modifier = Modifier.clickable { onAddressSelected(record.address) },
-                        )
-                        HorizontalDivider()
+                Column(modifier = Modifier.padding(16.dp)) {
+                    val messageRes = when {
+                        !scanPermissionGranted && Build.VERSION.SDK_INT >= 31 -> R.string.turn_on_nearby_devices_permission
+                        !scanPermissionGranted -> R.string.turn_on_location_permission
+                        !bluetoothEnabled || scanError is BleDeviceScanner.ScanStartError.BluetoothDisabled -> R.string.bluetooth_is_turned_off
+                        else -> R.string.nobluetooth
+                    }
+                    Text(
+                        text = stringResource(messageRes),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Spacer(Modifier.height(ui.spacerMedium))
+                    val buttonRes = when {
+                        !scanPermissionGranted -> R.string.permission
+                        !bluetoothEnabled || scanError is BleDeviceScanner.ScanStartError.BluetoothDisabled -> R.string.enable_bluetooth
+                        else -> R.string.search_bluetooth
+                    }
+                    Button(
+                        onClick = {
+                            when {
+                                !scanPermissionGranted -> requestScanPermission()
+                                !bluetoothEnabled || scanError is BleDeviceScanner.ScanStartError.BluetoothDisabled -> {
+                                    enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                                }
+                                else -> {
+                                    scanError = null
+                                    scanPermissionGranted = hasBleScanPermissions(context)
+                                    bluetoothEnabled = scanner.isBluetoothEnabled()
+                                    scanRetryKey += 1
+                                }
+                            }
+                        },
+                        modifier = Modifier.heightIn(min = ui.buttonHeight),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = ButtonDefaults.ContentPadding,
+                    ) {
+                        Text(stringResource(buttonRes))
                     }
                 }
-            }
-
-            if (stableDevices.isNotEmpty()) {
-                Column {
-                    stableDevices.forEach { stats ->
-                        OttaiScanResultRow(
-                            stats = stats,
-                            weak = false,
-                            selected = selectedAddress.equals(stats.candidate.address, ignoreCase = true),
-                            onClick = { onAddressSelected(stats.candidate.address) },
-                        )
-                    }
-                }
-            }
-
-            if (weakDevices.isNotEmpty()) {
-                Text(
-                    stringResource(R.string.ottai_ble_scan_weak_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Column {
-                    weakDevices.forEach { stats ->
-                        OttaiScanResultRow(
-                            stats = stats,
-                            weak = true,
-                            selected = selectedAddress.equals(stats.candidate.address, ignoreCase = true),
-                            onClick = { onAddressSelected(stats.candidate.address) },
-                        )
-                    }
-                }
-            }
-
-            if (stableDevices.isEmpty() && weakDevices.isEmpty()) {
-                Text(
-                    stringResource(
-                        if (scanActive) R.string.looking_for_transmitters else R.string.ottai_ble_scan_empty,
-                    ),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
     }
-}
-
-@Composable
-private fun OttaiScanResultRow(
-    stats: OttaiScanStats,
-    weak: Boolean,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    val device = stats.candidate
-    val labelRes = when {
-        weak -> R.string.ottai_ble_scan_weak
-        device.isLikelyOttai -> R.string.ottai_ble_scan_likely
-        device.isPossibleCgm -> R.string.ottai_ble_scan_possible
-        else -> R.string.ottai_ble_scan_unknown
-    }
-    ListItem(
-        headlineContent = {
-            Text(device.displayName.ifBlank { stringResource(R.string.unknown) })
-        },
-        supportingContent = {
-            Text("${stringResource(labelRes)} · ${device.address}")
-        },
-        leadingContent = {
-            Icon(
-                Icons.Default.Bluetooth,
-                contentDescription = null,
-                tint = if (selected) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
+    val deviceRows: LazyListScope.() -> Unit = {
+        items(devices, key = { it.candidate.address }) { stats ->
+            val device = stats.candidate
+            val supporting = listOfNotNull(
+                device.address,
+                stringResource(R.string.ottai_rssi_dbm, stats.bestRssi),
+                stringResource(R.string.ottai_ble_scan_weak).takeIf { !stats.isStableOfficialCandidate },
+            ).joinToString(" · ")
+            ListItem(
+                headlineContent = { Text(device.displayName.ifBlank { stringResource(R.string.unknown) }) },
+                supportingContent = { Text(supporting) },
+                leadingContent = { Icon(Symbols.BluetoothFilled, null) },
+                modifier = Modifier.clickable(enabled = enabled) { onAddressSelected(device.address) },
             )
-        },
-        trailingContent = {
-            Text("${device.rssi} dBm", style = MaterialTheme.typography.labelMedium)
-        },
-        modifier = Modifier.clickable(onClick = onClick),
+            HorizontalDivider()
+        }
+    }
+
+    OttaiSearchList(
+        selectedSensor = selectedSensor,
+        scrollRequest = scrollRequest,
+        focusSelectedSensor = focusSelectedSensor,
+        deviceCount = devices.size,
+        header = { Column(Modifier.fillMaxWidth(), content = searchHeader) },
+        devices = deviceRows,
+        footer = footer,
     )
-    HorizontalDivider()
 }
 
 /**

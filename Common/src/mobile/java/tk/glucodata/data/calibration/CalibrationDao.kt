@@ -5,6 +5,9 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface CalibrationDao {
+    @Query("UPDATE calibrations SET valueUnit = :unit WHERE valueUnit = -1")
+    suspend fun labelLegacyUnits(unit: Int)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(calibration: CalibrationEntity)
 
@@ -38,6 +41,12 @@ interface CalibrationDao {
     @Query("UPDATE calibrations SET sensorId = :sensorId WHERE id = :id")
     suspend fun updateSensorId(id: Int, sensorId: String): Int
     
+    @Query("DELETE FROM calibrations WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Int>)
+
+    @Query("DELETE FROM calibrations WHERE journalEntryId IS NOT NULL")
+    suspend fun deleteJournalDerived(): Int
+
     @Query("DELETE FROM calibrations")
     suspend fun deleteAll()
 }

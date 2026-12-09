@@ -32,14 +32,30 @@ enum class ManagedSensorCalibrationSource {
     ANYTIME,
 }
 
-enum class ManagedSensorUiFamily {
-    GENERIC,
-    MQ,
-    AIDEX,
-    ICAN,
-    ANYTIME,
-    OTTAI,
-    SIBIONICS,
+enum class ManagedSensorUiFamily(
+    /**
+     * What the native info block stores for this family (four bits, 0 = unknown;
+     * 8-15 use the fourth bit, which builds before it read as 0).
+     * Fixed here rather than taken from ordinal(), because the value is on disk
+     * and travels to other phones over Clone: reordering the enum must not
+     * relabel anyone's sensor.
+     */
+    val nativeCode: Int,
+) {
+    GENERIC(0),
+    MQ(1),
+    AIDEX(2),
+    ICAN(3),
+    ANYTIME(4),
+    OTTAI(5),
+    SIBIONICS(6),
+    NIGHTSCOUT(7),
+    MEDTRUM(8);
+
+    companion object {
+        fun fromNativeCode(code: Int): ManagedSensorUiFamily =
+            entries.firstOrNull { it.nativeCode == code } ?: GENERIC
+    }
 }
 
 data class ManagedSensorUiSnapshot(
@@ -69,6 +85,8 @@ data class ManagedSensorUiSnapshot(
     val supportsManualCalibration: Boolean = false,
     val supportsHardwareReset: Boolean = false,
     val supportsClearCalibration: Boolean = false,
+    /** Vendor has an on-demand self-test that measures the raw electrode current. */
+    val supportsSelfTest: Boolean = false,
     val sensorDetailTelemetry: String = "",
     val isVendorPaired: Boolean = false,
     val vendorCalibrations: List<ManagedSensorCalibrationRecord> = emptyList(),
@@ -81,6 +99,8 @@ data class ManagedSensorUiSnapshot(
     val vendorFirmware: String = "",
     val vendorHardware: String = "",
     val vendorModel: String = "",
+    /** Badge brand when it differs from the family's own ("LUMI" for a Lumiflex AiDex). */
+    val vendorBrand: String = "",
     val resetCompensationActive: Boolean = false,
     val resetCompensationStatus: String = "",
 )
@@ -122,6 +142,12 @@ interface ManagedBluetoothSensorDriver {
 
     fun softReconnect() {}
 
+    /**
+     * Drops the stored Bluetooth address and rescans, keeping the sensor's data and native
+     * backing. Drivers that cannot re-discover by scan fall back to a plain soft reconnect.
+     */
+    fun rePairBinding() { softReconnect() }
+
     /** Requests a fresh optional battery telemetry read without reconnecting. */
     fun requestBatteryRefresh(): Boolean = false
 
@@ -147,6 +173,9 @@ interface ManagedBluetoothSensorDriver {
 
     /** True when this driver consumes calibration for the requested display mode. */
     fun integratesUserCalibration(isRawMode: Boolean): Boolean = false
+
+    /** A replay changes Auto values even when calibration is disabled or Stock is restored. */
+    fun rewritesAutoHistory(): Boolean = false
 
     /** Calibration points or policy changed; stateful managed models may rebuild locally. */
     fun onUserCalibrationRevisionChanged(revision: Long) {}

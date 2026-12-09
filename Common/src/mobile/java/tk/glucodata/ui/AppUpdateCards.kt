@@ -2,6 +2,9 @@
 
 package tk.glucodata.ui
 
+import androidx.compose.material3.LinearWavyProgressIndicator
+import tk.glucodata.ui.components.IconButtonTooltip
+import androidx.compose.material3.IconButtonDefaults
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -32,18 +35,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.SystemUpdate
-import androidx.compose.material.icons.filled.Update
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -64,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import tk.glucodata.ui.components.IconTile
 import tk.glucodata.R
 import tk.glucodata.ui.components.CardPosition
 import tk.glucodata.ui.components.SettingsItem
@@ -72,6 +68,7 @@ import tk.glucodata.update.AppUpdateUiState
 import tk.glucodata.update.UpdateEligibility
 import tk.glucodata.update.UpdateError
 import tk.glucodata.update.UpdateStage
+import tk.glucodata.ui.symbols.Symbols
 
 /**
  * True when [DashboardAppUpdateBanner] would draw something.
@@ -116,7 +113,7 @@ fun DashboardAppUpdateBanner(
             accent = MaterialTheme.colorScheme.primary,
             title = stringResource(R.string.app_updates_intro_title),
             body = stringResource(R.string.app_updates_intro_body),
-            icon = Icons.Filled.Update,
+            icon = Symbols.UpdateFilled,
             // The X means the same thing as "Not now": answered, don't ask again. Leaving it
             // unanswered would just bring the card back on the next launch.
             onDismiss = { AppUpdateController.answerIntro(context, false) }
@@ -180,8 +177,7 @@ fun AppUpdatesSettingsItem(
     SettingsItem(
         title = stringResource(R.string.app_updates_title),
         subtitle = subtitle,
-        showArrow = true,
-        icon = Icons.Filled.SystemUpdate,
+        icon = Symbols.SystemUpdateFilled,
         iconTint = iconTint,
         position = position,
         onClick = onOpen
@@ -232,7 +228,7 @@ internal fun AppUpdateStatusCard(
             accent = MaterialTheme.colorScheme.error,
             title = stringResource(R.string.app_updates_permission_title),
             body = stringResource(R.string.app_updates_permission_body),
-            icon = Icons.Filled.Security,
+            icon = Symbols.SecurityFilled,
             elevated = true
         ) {
             AppUpdateFilledAction(
@@ -254,9 +250,9 @@ internal fun AppUpdateStatusCard(
                 Formatter.formatShortFileSize(context, state.downloadedBytes),
                 Formatter.formatShortFileSize(context, state.totalBytes)
             ),
-            icon = Icons.Filled.Download,
+            icon = Symbols.DownloadFilled,
             content = {
-                LinearProgressIndicator(
+                LinearWavyProgressIndicator(
                     progress = { state.downloadFraction },
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -274,8 +270,8 @@ internal fun AppUpdateStatusCard(
             accent = MaterialTheme.colorScheme.primary,
             title = stringResource(R.string.app_updates_verifying_title),
             body = stringResource(R.string.app_updates_verifying_body),
-            icon = Icons.Filled.Security,
-            content = { LinearProgressIndicator(modifier = Modifier.fillMaxWidth()) }
+            icon = Symbols.SecurityFilled,
+            content = { LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth()) }
         )
 
         // Reached when the system prompt was dismissed or the install failed. The normal path
@@ -286,7 +282,7 @@ internal fun AppUpdateStatusCard(
             title = stringResource(R.string.app_updates_ready_title, update?.versionName.orEmpty()),
             body = state.error?.let { updateErrorText(it) }
                 ?: stringResource(R.string.app_updates_ready_body),
-            icon = Icons.Filled.SystemUpdate,
+            icon = Symbols.SystemUpdateFilled,
             elevated = true
         ) {
             AppUpdateTextAction(
@@ -312,7 +308,7 @@ internal fun AppUpdateStatusCard(
                 accent = MaterialTheme.colorScheme.error,
                 title = stringResource(R.string.app_updates_error_title),
                 body = updateErrorText(state.error),
-                icon = Icons.Filled.ErrorOutline,
+                icon = Symbols.Error,
                 onDismiss = onDismiss,
                 elevated = true
             )
@@ -336,7 +332,7 @@ internal fun AppUpdateStatusCard(
                             Formatter.formatShortFileSize(context, update.artifact.sizeBytes)
                         )
                     },
-                    icon = Icons.Filled.Download,
+                    icon = Symbols.DownloadFilled,
                     onDismiss = onDismiss,
                     elevated = true
                 ) {
@@ -464,18 +460,19 @@ internal fun AppUpdateCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.titleMediumEmphasized,
                         modifier = Modifier.weight(1f)
                     )
                     if (onDismiss != null) {
-                        IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
-                            Icon(
-                                Icons.Filled.Close,
-                                contentDescription = stringResource(R.string.cgm_readiness_dismiss_action),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
-                            )
+                        IconButtonTooltip(stringResource(R.string.cgm_readiness_dismiss_action)) {
+                            IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp), shapes = IconButtonDefaults.shapes()) {
+                                Icon(
+                                    Symbols.CloseFilled,
+                                    contentDescription = stringResource(R.string.cgm_readiness_dismiss_action),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -513,23 +510,16 @@ internal fun AppUpdateCard(
 /** Same tile as a settings row's icon: 40 dp, 12 dp radius, 12 % tint, 24 dp glyph. */
 @Composable
 private fun AppUpdateIconTile(icon: ImageVector, color: Color) {
-    Surface(
-        modifier = Modifier.size(40.dp),
-        shape = RoundedCornerShape(12.dp),
-        color = color.copy(alpha = 0.12f),
-        contentColor = color
-    ) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Icon(icon, contentDescription = null, modifier = Modifier.size(24.dp))
-        }
-    }
+    IconTile(icon = icon, tint = color)
 }
 
 @Composable
 internal fun AppUpdateFilledAction(label: String, accent: Color, onClick: () -> Unit) {
     Button(
         onClick = onClick,
-        colors = ButtonDefaults.buttonColors(containerColor = accent)
+        colors = ButtonDefaults.buttonColors(containerColor = accent),
+        shapes = ButtonDefaults.shapes(),
+        contentPadding = ButtonDefaults.ContentPadding
     ) {
         Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
@@ -537,7 +527,7 @@ internal fun AppUpdateFilledAction(label: String, accent: Color, onClick: () -> 
 
 @Composable
 internal fun AppUpdateTextAction(label: String, onClick: () -> Unit) {
-    TextButton(onClick = onClick) {
+    TextButton(onClick = onClick, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
         Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

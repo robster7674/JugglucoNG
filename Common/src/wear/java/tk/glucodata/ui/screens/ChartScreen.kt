@@ -31,6 +31,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -41,6 +42,9 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.ScreenScaffold
@@ -57,7 +61,6 @@ import tk.glucodata.GlucosePoint
 import tk.glucodata.GlucoseRangeColors
 import tk.glucodata.GlucoseValuePlausibility
 import tk.glucodata.Natives
-import tk.glucodata.NotificationHistorySource
 import tk.glucodata.R
 import tk.glucodata.UiRefreshBus
 import tk.glucodata.ui.WearGlucoseStore
@@ -69,6 +72,13 @@ private const val HOUR_MS = 3_600_000L
 // oldest synced reading instead of stopping a day back.
 private const val MAX_HISTORY_HOURS = 14 * 24
 private const val RIGHT_GAP_FRACTION = 0.09f
+
+/**
+ * The most of the visible window the forecast may occupy. The horizon is set on
+ * the phone and can be hours; without a cap a 3h view spent nearly half its
+ * width on the future.
+ */
+private const val PREDICTION_MAX_FRACTION = 0.22f
 private const val MIN_VIEWPORT_MS = 45 * 60_000L
 
 private fun plausibleRawValue(point: GlucosePoint, isMmol: Boolean): Float? =
@@ -78,6 +88,19 @@ private fun plausibleRawValue(point: GlucosePoint, isMmol: Boolean): Float? =
 
 internal data class ChartThresholds(val low: Float, val high: Float, val veryLow: Float, val veryHigh: Float)
 internal data class CalibrationMark(val timestamp: Long, val value: Float)
+
+/**
+ * A second sensor's trace, drawn under the primary in its own colour as the
+ * phone draws its peers. Only the lane the peer's view mode shows first is
+ * drawn; the watch has no room for two lanes per sensor.
+ */
+internal data class WearPeerSeries(
+    val sensorId: String,
+    val points: List<GlucosePoint>,
+    val useRaw: Boolean,
+    val color: Color,
+)
+
 internal data class WearChartData(
     val points: List<GlucosePoint>,
     val calibrations: List<CalibrationMark>,
@@ -86,6 +109,12 @@ internal data class WearChartData(
     val end: Long,
     val historyStart: Long,
     val isMmol: Boolean,
+    /** Forward simulation of the auto lane; empty when switched off. */
+    val prediction: List<tk.glucodata.data.prediction.GlucosePredictionPoint> = emptyList(),
+    /** Forward simulation of the raw lane, for the modes that show it. */
+    val predictionRaw: List<tk.glucodata.data.prediction.GlucosePredictionPoint> = emptyList(),
+    /** The other selected sensors, in the phone's order. */
+    val peers: List<WearPeerSeries> = emptyList(),
 )
 
 private fun thresholds(isMmol: Boolean): ChartThresholds {
@@ -108,9 +137,8 @@ internal fun chartDataFrom(snapshot: WearGlucoseStore.Snapshot, hours: Int): Wea
     val now = System.currentTimeMillis()
     val duration = hours * HOUR_MS
     val start = now - duration
-    val end = now + (duration * RIGHT_GAP_FRACTION).toLong()
-    val historyStart = if (snapshot.isLoaded) snapshot.horizonStartMs else start
     val isMmol = snapshot.isMmol
+    val historyStart = if (snapshot.isLoaded) snapshot.horizonStartMs else start
     val conversion = if (isMmol) 18.0182f else 1f
     val anchors = snapshot.anchors
     val marks = anchors.indices.step(3).mapNotNull { offset ->
@@ -118,7 +146,34 @@ internal fun chartDataFrom(snapshot: WearGlucoseStore.Snapshot, hours: Int): Wea
         CalibrationMark(anchors[offset + 2].toLong(), anchors[offset + 1].toFloat() / conversion)
             .takeIf { it.timestamp in historyStart..now && it.value.isFinite() && it.value > 0f }
     }
-    return WearChartData(snapshot.points, marks, thresholds(isMmol), start, end, historyStart, isMmol)
+    // Both lanes are projected; which of them is drawn is the view mode's call,
+    // as it is on the phone.
+    val prediction = runCatching {
+        tk.glucodata.ui.WearPrediction.forecast(snapshot.points, isMmol)
+    }.getOrDefault(emptyList())
+    val predictionRaw = runCatching {
+        tk.glucodata.ui.WearPrediction.forecast(snapshot.points, isMmol, useRaw = true)
+    }.getOrDefault(emptyList())
+    // The window reaches far enough forward to show the forecast, but no more
+    // than PREDICTION_MAX_FRACTION of it: a two-hour horizon on a three-hour
+    // view was giving the future 40% of the screen and squeezing the readings
+    // that actually happened into the left half.
+    val forecastEnd = maxOf(
+        prediction.lastOrNull()?.timestamp ?: 0L,
+        predictionRaw.lastOrNull()?.timestamp ?: 0L,
+    )
+    val forecastRoom = (duration * PREDICTION_MAX_FRACTION).toLong()
+    val end = maxOf(
+        now + (duration * RIGHT_GAP_FRACTION).toLong(),
+        minOf(forecastEnd, now + forecastRoom),
+    )
+    val peers = snapshot.peers.map { peer ->
+        WearPeerSeries(peer.sensorId, peer.points, peer.isRawMode, Color(peer.colorArgb))
+    }
+    return WearChartData(
+        snapshot.points, marks, thresholds(isMmol), start, end, historyStart, isMmol,
+        prediction, predictionRaw, peers,
+    )
 }
 
 private fun clampedViewport(data: WearChartData, start: Long, end: Long): Pair<Long, Long> {
@@ -146,13 +201,17 @@ internal fun InteractiveWearChartPanel(
     showRangeOverlay: Boolean = true,
     onRangeIndexChange: ((Int) -> Unit)? = null,
     onGestureOwnership: ((Boolean) -> Unit)? = null,
+    /** Tapping the scrub chip acts on the reading it is showing. */
+    onSelectedReadingClick: ((GlucosePoint) -> Unit)? = null,
     headlineTopPadding: androidx.compose.ui.unit.Dp = 3.dp,
 ) {
     var rangeIndex by remember { mutableIntStateOf(initialRangeIndex.coerceIn(CHART_RANGES.indices)) }
     LaunchedEffect(Unit) { WearGlucoseStore.start() }
     val storeSnapshot by WearGlucoseStore.snapshot.collectAsState()
     val isMmol = storeSnapshot.isMmol
-    val viewMode = if (storeSnapshot.isRawMode) 1 else 0
+    // The full mode, not a raw/auto boolean: collapsing it here meant the
+    // second trace of auto+raw / raw+auto could never be drawn.
+    val viewMode = storeSnapshot.viewMode
     val data = remember(storeSnapshot, rangeIndex) {
         chartDataFrom(storeSnapshot, CHART_RANGES[rangeIndex])
     }
@@ -215,10 +274,14 @@ internal fun InteractiveWearChartPanel(
 
     val primaryRaw = viewMode == 1 || viewMode == 3
     val showSecondary = viewMode == 2 || viewMode == 3
+    val neutralLineColor = MaterialTheme.colorScheme.onSurface
     val lineColor = data.points.lastOrNull()?.let {
-        rangeColor(if (primaryRaw) plausibleRawValue(it, isMmol) ?: it.value else it.value, isMmol)
-    }
-        ?: Color(tk.glucodata.ui.WearColorPrefs.inRangeColor())
+        rangeColor(
+            if (primaryRaw) plausibleRawValue(it, isMmol) ?: it.value else it.value,
+            isMmol,
+            neutralLineColor,
+        )
+    } ?: neutralLineColor
     val gridColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.13f)
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
     val targetColor = Color(GlucoseRangeColors.inRange(true))
@@ -249,9 +312,11 @@ internal fun InteractiveWearChartPanel(
                 viewportStart = viewportStart,
                 viewportEnd = viewportEnd,
                 lineColor = lineColor,
+                neutralColor = neutralLineColor,
                 rawColor = labelColor.copy(alpha = 0.52f),
                 primaryRaw = primaryRaw,
                 showSecondary = showSecondary,
+                peerNeutralColor = labelColor,
                 targetColor = targetColor,
                 alarmColor = alarmColor,
                 gridColor = gridColor,
@@ -260,6 +325,11 @@ internal fun InteractiveWearChartPanel(
                 selectionColor = selectionColor,
                 formatTime = { timeFormat.format(Date(it)) },
                 onSelect = { selected = it },
+                // Tapping the selected reading again clears it, which is the way
+                // out of scrubbing and what brings the range chip back.
+                onToggleSelect = { picked ->
+                    selected = picked?.takeIf { it.timestamp != selected?.timestamp }
+                },
                 onViewportChange = { start, end ->
                     clampedViewport(data, start, end).let {
                         viewportStart = it.first
@@ -279,29 +349,78 @@ internal fun InteractiveWearChartPanel(
                 onGestureOwnership = onGestureOwnership,
                 modifier = Modifier.fillMaxSize().padding(top = 24.dp, bottom = 8.dp),
             )
-            if (showRangeOverlay) WearChartRangeChip(
-                rangeIndex = rangeIndex,
-                onClick = {
-                    rangeIndex = (rangeIndex + 1) % CHART_RANGES.size
-                    onRangeIndexChange?.invoke(rangeIndex)
-                },
-                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 2.dp),
-            )
-            val headline = selected?.let {
-                val raw = plausibleRawValue(it, isMmol)
-                val primary = if (primaryRaw && raw != null) raw else it.value
-                val secondary = if (showSecondary) {
-                    if (primaryRaw) it.value else raw
-                } else null
-                val values = if (secondary != null) {
-                    "${formatWearGlucose(primary, isMmol)} / ${formatWearGlucose(secondary, isMmol)}"
-                } else {
-                    formatWearGlucose(primary, isMmol)
+            // The selected reading's time takes the range chip's place: same
+            // pill, same spot, so the swap costs no layout and the bottom is
+            // never left holding two chips in the one gap between axis labels.
+            val scrubbed = selected
+            if (scrubbed != null) {
+                WearChartChip(
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 2.dp),
+                ) {
+                    Text(
+                        timeFormat.format(Date(scrubbed.timestamp)),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
                 }
-                "$values  ${timeFormat.format(Date(it.timestamp))}"
+            } else if (showRangeOverlay) {
+                WearChartRangeChip(
+                    rangeIndex = rangeIndex,
+                    onClick = {
+                        rangeIndex = (rangeIndex + 1) % CHART_RANGES.size
+                        onRangeIndexChange?.invoke(rangeIndex)
+                    },
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 2.dp),
+                )
             }
-            headline?.let {
-                Text(it, style = MaterialTheme.typography.labelLarge, modifier = Modifier.align(Alignment.TopCenter).padding(top = headlineTopPadding))
+            // The value butts straight against the bottom of the host's header,
+            // so it sits in the band the hero already occupies rather than out
+            // over the trace. It tracks the cursor horizontally; the selection
+            // line is what actually ties it to a reading.
+            scrubbed?.let { point ->
+                val dvs = tk.glucodata.ui.DisplayValueResolver.resolve(
+                    autoValue = point.value,
+                    rawValue = point.rawValue,
+                    viewMode = viewMode,
+                    isMmol = isMmol,
+                )
+                val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
+                val onSurface = MaterialTheme.colorScheme.onSurface
+                WearChartChip(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(top = headlineTopPadding)
+                        .then(
+                            onSelectedReadingClick?.let { act ->
+                                Modifier.pointerInput(point.timestamp) {
+                                    detectTapGestures { act(point) }
+                                }
+                            } ?: Modifier,
+                        )
+                        .cursorAnchored(
+                            fraction = (point.timestamp - viewportStart).toFloat() /
+                                (viewportEnd - viewportStart).toFloat().coerceAtLeast(1f),
+                            edgeInset = 16.dp,
+                        ),
+                ) {
+                    Text(
+                        tk.glucodata.ui.buildGlucoseString(
+                            dvs = dvs,
+                            primaryColor = onSurface,
+                            secondaryColor = onSurfaceVariant.copy(alpha = 0.75f),
+                            unitColor = onSurfaceVariant.copy(alpha = 0.6f),
+                            tertiaryColor = onSurfaceVariant.copy(alpha = 0.5f),
+                        ),
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        maxLines = 1,
+                    )
+                }
             }
             if (data.points.isEmpty()) {
                 Text(
@@ -314,6 +433,52 @@ internal fun InteractiveWearChartPanel(
     }
 }
 
+/**
+ * The chart's chip shell: the tonal pill the range control already used, reused
+ * so the scrub readouts read as the same family rather than as loose text.
+ */
+@Composable
+private fun WearChartChip(
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        modifier
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f), CircleShape)
+            .padding(horizontal = 9.dp, vertical = 3.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        content()
+    }
+}
+
+/**
+ * Centres this element on [fraction] of the parent's width — the cursor's
+ * position — and keeps it wholly on screen.
+ *
+ * The phone can let its scrub card hang off the plot and rely on the margins.
+ * A round watch has no margins: a chip centred on a cursor near either end
+ * disappears under the bezel, so it is clamped to [edgeInset] instead, which
+ * leaves the selection line to say precisely which reading is meant.
+ */
+private fun Modifier.cursorAnchored(fraction: Float, edgeInset: Dp): Modifier =
+    layout { measurable, constraints ->
+        val placeable = measurable.measure(constraints.copy(minWidth = 0))
+        if (!constraints.hasBoundedWidth) {
+            return@layout layout(placeable.width, placeable.height) { placeable.placeRelative(0, 0) }
+        }
+        val parentWidth = constraints.maxWidth
+        val inset = edgeInset.roundToPx()
+        val centred = (parentWidth * fraction.coerceIn(0f, 1f)).toInt() - placeable.width / 2
+        val minX = inset.coerceAtMost((parentWidth - placeable.width).coerceAtLeast(0))
+        val maxX = (parentWidth - placeable.width - inset).coerceAtLeast(minX)
+        // Span the full width so the chip's own bounds stay inside this node
+        // rather than being drawn outside a narrow one.
+        layout(parentWidth, placeable.height) {
+            placeable.placeRelative(centred.coerceIn(minX, maxX), 0)
+        }
+    }
+
 @Composable
 internal fun WearChartRangeChip(
     rangeIndex: Int,
@@ -322,18 +487,18 @@ internal fun WearChartRangeChip(
 ) {
     Text(
         CHART_RANGES[rangeIndex.coerceIn(CHART_RANGES.indices)].let { h ->
-            if (h >= 48) "${h / 24}d" else "${h}h"
+            if (h >= 48) "${h / 24}D" else "${h}H"
         },
-        style = MaterialTheme.typography.labelLarge,
+        style = MaterialTheme.typography.labelMedium,
         modifier = modifier
             .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.85f), CircleShape)
             .pointerInput(Unit) { detectTapGestures { onClick() } }
-            .padding(horizontal = 11.dp, vertical = 4.dp),
+            .padding(horizontal = 9.dp, vertical = 3.dp),
     )
 }
 
 private fun currentWearViewMode(): Int {
-    val sensor = NotificationHistorySource.resolveSensorSerial()
+    val sensor = tk.glucodata.ui.WearSensorSelection.resolve()
     return CurrentDisplaySource.resolveViewModeForSensor(sensor).coerceIn(0, 3)
 }
 
@@ -401,9 +566,14 @@ internal fun WearChart(
     viewportStart: Long = data.start,
     viewportEnd: Long = data.end,
     lineColor: Color,
+    /** The in-range trace tone. Must not be range-derived, or the banding
+     *  paints every in-range stretch with whatever the newest reading is. */
+    neutralColor: Color = lineColor,
     rawColor: Color = Color.Transparent,
     primaryRaw: Boolean = false,
     showSecondary: Boolean = false,
+    /** What peer colours are toned down toward, as the phone tones its peers. */
+    peerNeutralColor: Color = Color.Gray,
     targetColor: Color,
     alarmColor: Color,
     gridColor: Color,
@@ -411,7 +581,10 @@ internal fun WearChart(
     selected: GlucosePoint?,
     selectionColor: Color,
     formatTime: (Long) -> String,
+    /** Drag scrubbing: follows the finger, always selects what is under it. */
     onSelect: (GlucosePoint?) -> Unit,
+    /** Tap: selects, or clears when the tapped reading is already selected. */
+    onToggleSelect: (GlucosePoint?) -> Unit,
     onViewportChange: ((Long, Long) -> Unit)? = null,
     onReset: (() -> Unit)? = null,
     modifier: Modifier,
@@ -419,6 +592,11 @@ internal fun WearChart(
     val selectedState = rememberUpdatedState(selected)
     val viewportPoints = remember(data.points, viewportStart, viewportEnd) {
         data.points.filter { it.timestamp in viewportStart..viewportEnd }
+    }
+    val viewportPeers = remember(data.peers, viewportStart, viewportEnd) {
+        data.peers.map { peer ->
+            peer.copy(points = peer.points.filter { it.timestamp in viewportStart..viewportEnd })
+        }
     }
     fun pointAt(x: Float, width: Int): GlucosePoint? {
         if (width <= 0) return null
@@ -451,18 +629,47 @@ internal fun WearChart(
                 }
             }
             .pointerInput(Unit) {
-                detectDragGesturesAfterLongPress(
-                    onDragStart = { onSelect(pointAtLive(it.x, size.width, liveStart.value, liveEnd.value, livePoints.value)) },
-                    onDrag = { change, _ ->
-                        change.consume()
-                        onSelect(pointAtLive(change.position.x, size.width, liveStart.value, liveEnd.value, livePoints.value))
-                    },
-                )
+                // Scrubbing holds gesture ownership for its whole duration, the
+                // same lever panning uses. Without it the parent list kept its
+                // scrolling live, so dragging the finger down off the curve
+                // pushed the whole screen away mid-scrub.
+                val ownership = onGestureOwnership ?: {}
+                var owned = false
+                fun release() {
+                    if (owned) {
+                        owned = false
+                        ownership(false)
+                    }
+                }
+                // Ownership must survive every exit, cancellation included: the
+                // pan path carries the same guard because a leaked claim leaves
+                // the screen unscrollable until the app is restarted.
+                try {
+                    detectDragGesturesAfterLongPress(
+                        onDragStart = {
+                            owned = true
+                            ownership(true)
+                            onSelect(pointAtLive(it.x, size.width, liveStart.value, liveEnd.value, livePoints.value))
+                        },
+                        onDrag = { change, _ ->
+                            change.consume()
+                            onSelect(pointAtLive(change.position.x, size.width, liveStart.value, liveEnd.value, livePoints.value))
+                        },
+                        onDragEnd = { release() },
+                        onDragCancel = { release() },
+                    )
+                } finally {
+                    release()
+                }
             }
             .pointerInput(Unit) {
                 detectTapGestures(
                     onDoubleTap = { onReset?.invoke() },
-                    onTap = { onSelect(pointAt(it.x, size.width)) },
+                    // Only a tap toggles. Routing the drag through the same
+                    // callback made scrubbing flicker: the nearest reading stays
+                    // the same across many pixels of travel, and every repeat
+                    // read as "tapped the selected one again" and cleared it.
+                    onTap = { onToggleSelect(pointAt(it.x, size.width)) },
                 )
             }
     }
@@ -491,6 +698,31 @@ internal fun WearChart(
                     }
                 }
             }
+            // A peer that sits outside the primary's range is still on the
+            // chart, so the range fits both — the phone fits every series.
+            viewportPeers.forEach { peer ->
+                peer.points.forEach { point ->
+                    val value = if (peer.useRaw) plausibleRawValue(point, data.isMmol) else point.value
+                    if (value != null && value.isFinite() && value > 0f) {
+                        minValue = minOf(minValue, value)
+                        maxValue = maxOf(maxValue, value)
+                    }
+                }
+            }
+            fun forecastFor(raw: Boolean) = if (raw) data.predictionRaw else data.prediction
+            // Only the lanes actually drawn may stretch the range.
+            val drawnForecasts = buildList {
+                add(forecastFor(primaryRaw))
+                if (showSecondary) add(forecastFor(!primaryRaw))
+            }
+            drawnForecasts.forEach { series ->
+                series.forEach { point ->
+                    if (point.timestamp in viewportStart..viewportEnd && point.value.isFinite()) {
+                        minValue = minOf(minValue, point.value)
+                        maxValue = maxOf(maxValue, point.value)
+                    }
+                }
+            }
             val padding = ((maxValue - minValue) * 0.12f).coerceAtLeast(if (data.isMmol) 0.4f else 8f)
             minValue = (minValue - padding).coerceAtLeast(floor)
             maxValue += padding
@@ -502,10 +734,10 @@ internal fun WearChart(
             fun x(time: Long) = ((time - viewportStart).toFloat() / timeRange) * size.width
             fun y(value: Float) = plotBottom - ((value - minValue) / valueRange) * plotHeight
 
-            fun buildCurve(raw: Boolean): Path {
+            fun buildCurve(raw: Boolean, series: List<GlucosePoint> = viewportPoints): Path {
                 val curve = Path()
                 var previous: Offset? = null
-                viewportPoints.forEach { point ->
+                series.forEach { point ->
                     val value = if (raw) plausibleRawValue(point, data.isMmol) else point.value
                     if (value == null || !value.isFinite() || value <= 0f) {
                         previous = null
@@ -526,6 +758,65 @@ internal fun WearChart(
 
             val curve = buildCurve(primaryRaw)
             val secondaryCurve = if (showSecondary) buildCurve(!primaryRaw) else null
+            // Peers are toned toward neutral and drawn thinner, under the
+            // primary, the way the phone's chart keeps its peers legible
+            // without competing with the main trace.
+            val peerCurves = viewportPeers.mapNotNull { peer ->
+                if (peer.points.size < 2) return@mapNotNull null
+                val tone = androidx.compose.ui.graphics.lerp(peer.color, peerNeutralColor, 0.46f).copy(alpha = 0.76f)
+                buildCurve(peer.useRaw, peer.points) to tone
+            }
+            // The trace is banded by height, as the phone's is: the stretch that
+            // sits below target comes out low-coloured wherever it is in the
+            // window. Colouring the whole line from the newest reading — what
+            // the watch did — hid every excursion the moment it recovered.
+            val curveBrush = tk.glucodata.ui.GlucoseChartBands.verticalStops(
+                veryHigh = Color(GlucoseRangeColors.veryHigh(true)),
+                high = Color(GlucoseRangeColors.high(true)),
+                // Neutral, never lineColor: that is derived from the newest
+                // reading, so while the sensor sat low the in-range stops were
+                // handed the low tone and the whole curve came out salmon —
+                // including the stretches that were squarely in range.
+                inRange = neutralColor,
+                low = Color(GlucoseRangeColors.low(true)),
+                veryLow = Color(GlucoseRangeColors.veryLow(true)),
+                yVeryHigh = y(data.thresholds.veryHigh),
+                yHigh = y(data.thresholds.high),
+                yLow = y(data.thresholds.low),
+                yVeryLow = y(data.thresholds.veryLow),
+                chartHeightPx = size.height,
+                // The watch canvas is a fraction of the phone's; the phone's
+                // 18px fade would swallow the in-range band whole.
+                fadePx = 6.dp.toPx(),
+            ).takeIf { it.isNotEmpty() }?.let { stops ->
+                Brush.verticalGradient(*stops.toTypedArray(), startY = 0f, endY = size.height)
+            }
+            // Drawn dashed and dimmed, so it never reads as measured data. One
+            // path per lane on show: the phone forecasts every series it draws,
+            // and a raw trace with no forecast beside a projected auto one reads
+            // as the raw lane having stopped.
+            fun forecastPath(series: List<tk.glucodata.data.prediction.GlucosePredictionPoint>): Path? {
+                if (series.size < 2) return null
+                val path = Path()
+                var started = false
+                series.forEach { point ->
+                    if (!point.value.isFinite() || point.value <= 0f) return@forEach
+                    if (point.timestamp > viewportEnd) return@forEach
+                    val px = x(point.timestamp)
+                    val py = y(point.value)
+                    if (!started) {
+                        path.moveTo(px, py)
+                        started = true
+                    } else {
+                        path.lineTo(px, py)
+                    }
+                }
+                return if (started) path else null
+            }
+            val predictionPath = forecastPath(forecastFor(primaryRaw))
+            val predictionSecondaryPath =
+                if (showSecondary) forecastPath(forecastFor(!primaryRaw)) else null
+            val predictionDash = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 4.dp.toPx()))
             val alarmDash = PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 5.dp.toPx()))
             val calibrationDrops = data.calibrations.mapNotNull { mark ->
                 if (mark.timestamp !in viewportStart..viewportEnd) return@mapNotNull null
@@ -575,8 +866,27 @@ internal fun WearChart(
                     textPaint.textAlign = android.graphics.Paint.Align.CENTER
                     drawContext.canvas.nativeCanvas.drawText(text, lineX, size.height - 2.dp.toPx(), textPaint)
                 }
+                predictionSecondaryPath?.let {
+                    drawPath(
+                        it,
+                        rawColor.copy(alpha = 0.75f),
+                        style = Stroke(1.2.dp.toPx(), pathEffect = predictionDash),
+                    )
+                }
+                predictionPath?.let {
+                    drawPath(
+                        it,
+                        neutralColor.copy(alpha = 0.55f),
+                        style = Stroke(1.8.dp.toPx(), pathEffect = predictionDash),
+                    )
+                }
                 secondaryCurve?.let { drawPath(it, rawColor, style = Stroke(1.35.dp.toPx())) }
-                if (viewportPoints.size >= 2) drawPath(curve, lineColor, style = Stroke(2.6.dp.toPx()))
+                peerCurves.forEach { (path, tone) -> drawPath(path, tone, style = Stroke(1.8.dp.toPx())) }
+                if (viewportPoints.size >= 2) {
+                    val stroke = Stroke(2.6.dp.toPx())
+                    if (curveBrush != null) drawPath(curve, curveBrush, style = stroke)
+                    else drawPath(curve, lineColor, style = stroke)
+                }
                 calibrationDrops.forEach { drawPath(it, selectionColor) }
                 selectedState.value?.takeIf { it.timestamp in viewportStart..viewportEnd }?.let {
                     val sx = x(it.timestamp)

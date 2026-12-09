@@ -46,12 +46,15 @@ struct ICE_data {
  //   int sendsize=0;
     int lastpacket=0; 
     int nextAck=0;
-    bool shutdown=false;
+    std::atomic_bool shutdown{false};
     bool sendShutdown=false;
     bool  sendStop=false;
     int allindex;
     bool side;
-    ICE_data(int index,int t):allindex(index),side(t) {
+    // The connection this channel belongs to. A deleted host's connection is
+    // still torn down after its slot in connections[] holds another one.
+    ICEConnect *owner;
+    ICE_data(ICEConnect *con,int index,int t):allindex(index),side(t),owner(con) {
         };
     std::bitset<sendwindow>  acknowledged;
     uint32_t starttime=time(nullptr);
@@ -117,22 +120,32 @@ struct ICE_data {
  //       std::lock_guard<std::mutex> lck( receiveMutex);
         receiveCond.notify_one();
         }
-    int receive(juice_agent_t *agent,char *buf, const int maxbuf);
+    // timeoutSecs>0 gives up after that long without data, like a TCP
+    // SO_RCVTIMEO; 0 waits as long as the peer keeps acknowledging asks.
+    int receive(juice_agent_t *agent,char *buf, const int maxbuf,int timeoutSecs=0);
     void resetReceive() {
         offset=0;
         datalen=-1;
         askedData=false;
         databuf.clear();
         }
-    void reStarted() {
+    void reStarted(bool preservePeerRequest=false) {
         resetReceive();
         shutdown=false;
         sendShutdown=false;
         sendStop=false;
+        {
+        std::lock_guard<std::mutex> lck(sendMutex);
         sentAck=false;
         lastAcked=false;
-        certain_try_acquire(doSend);
-        LOGGERICE("reStarted side=%d doSend(%p).try_acquire()\n",side,&doSend);
+        }
+        {
+        std::lock_guard<std::mutex> lck(doSendMutex);
+        if(!preservePeerRequest)
+            certain_try_acquire(doSend);
+        }
+        LOGGERICE("reStarted side=%d doSend(%p) preservePeerRequest=%d\n",
+                  side,&doSend,preservePeerRequest);
         };
     void reCreated() {
         send_trans_id=0;

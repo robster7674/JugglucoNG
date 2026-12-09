@@ -41,6 +41,18 @@ object DisplayTrendSource {
         }
 
         val candidate = GlucosePoint(current.timeMillis, autoValue, rawValue)
+        candidate.sensorSerial = current.sensorId ?: activeSensorSerial
+        // The live tail can replace the persisted point of the same minute.
+        // Carry that minute's interval and record, never an older sensor's band.
+        history.asReversed().firstOrNull { point ->
+            point.timestamp / 60_000L == candidate.timestamp / 60_000L &&
+                (point.sensorSerial == null || candidate.sensorSerial == null ||
+                    SensorIdentity.matches(point.sensorSerial, candidate.sensorSerial))
+        }?.let { point ->
+            candidate.uncertainty = point.uncertainty?.shifted(candidate.value - point.value)
+            candidate.sealedDisplayValue = point.sealedDisplayValue
+            candidate.sealedDisplayViewMode = point.sealedDisplayViewMode
+        }
         if (history.isEmpty()) {
             return listOf(candidate)
         }
@@ -63,6 +75,23 @@ object DisplayTrendSource {
             merged.add(candidate)
         }
         return merged
+    }
+
+    /**
+     * [historyPoints] cut at the reading [shown] presents. With Fewer readings on the current
+     * value, [CurrentDisplaySource.resolveCurrent] shows the last completed interval's reading,
+     * older than the newest stored one; an arrow or Δ beside that value must end there too.
+     * Only for surfaces that show [shown] itself, not ones that send the newest reading.
+     */
+    @JvmStatic
+    fun endingAtShown(
+        historyPoints: List<GlucosePoint>?,
+        shown: CurrentDisplaySource.Snapshot?
+    ): List<GlucosePoint> {
+        val history = historyPoints ?: return emptyList()
+        val shownAt = shown?.timeMillis ?: return history
+        if ((history.lastOrNull()?.timestamp ?: Long.MIN_VALUE) <= shownAt) return history
+        return history.filter { it.timestamp <= shownAt }
     }
 
     /**
@@ -90,6 +119,35 @@ object DisplayTrendSource {
             return augmented
         }
         return augmented.filter { it.timestamp >= cutoff }
+    }
+
+    /** Noise describes live data only, including after a wall-clock rollback. */
+    @JvmStatic
+    fun isFreshForExchange(timestamp: Long, nowMillis: Long): Boolean =
+        timestamp > 0L && timestamp >= nowMillis - Notify.glucosetimeout &&
+            timestamp <= nowMillis + Notify.glucosetimeout
+
+    /**
+     * The primary series sent by this exchange: the captured history, exchange smoothing,
+     * selected lane and software calibration. Never reload current state while sending it.
+     */
+    @JvmStatic
+    fun exchangePoints(reading: CurrentDisplaySource.ResolvedReading?): List<GlucosePoint> {
+        if (reading == null) return emptyList()
+        val current = reading.snapshot
+        val cutoff = current.timeMillis - TREND_WINDOW_MS
+        val points = reading.points.filter {
+            it.timestamp >= cutoff && it.timestamp < current.timeMillis &&
+                (it.sensorSerial == null || SensorIdentity.matches(it.sensorSerial, current.sensorId))
+        }.map { point ->
+            val primary = CurrentDisplaySource.resolveDisplayValuesForPoint(
+                point, current.viewMode, current.isMmol, current.sensorId
+            ).primaryValue
+            GlucosePoint(point.timestamp, primary)
+        }
+        // The payload's own primary is authoritative, including imported calibration. The
+        // asynchronous history write may not exist yet, or a later reading may already exist.
+        return points + GlucosePoint(current.timeMillis, current.primaryValue)
     }
 
     @JvmStatic

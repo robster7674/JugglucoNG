@@ -17,9 +17,14 @@ object WearRoutingRequest {
     private const val PREFS = "wear_routing_request"
     private const val KEY_DIRECT = "direct."
     private const val KEY_ENTER = "enter."
+    private const val KEY_SENSOR = "sensor."
 
     private fun prefs() = Applic.app
         ?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    data class DirectSensorRoute(
+        val nodeId: String,
+    )
 
     @JvmStatic
     fun directRequested(nodeId: String): Boolean =
@@ -31,10 +36,59 @@ object WearRoutingRequest {
 
     @JvmStatic
     fun record(nodeId: String, direct: Boolean, enter: Boolean) {
-        prefs()?.edit()
+        val editor = prefs()?.edit()
             ?.putBoolean(KEY_DIRECT + nodeId, direct)
             ?.putBoolean(KEY_ENTER + nodeId, enter)
-            ?.apply()
+            ?: return
+        if (direct) {
+            SensorIdentity.canonicalSensorId(SensorIdentity.resolveMainSensor())
+                ?.takeIf { it.isNotBlank() }
+                ?.let { editor.putString(KEY_SENSOR + nodeId, it) }
+        } else {
+            editor.remove(KEY_SENSOR + nodeId)
+        }
+        editor.apply()
+    }
+
+    /**
+     * Revoke every direct route for [serial] and return the watches that need a
+     * stop command. The in-memory preference change is immediate, so ownership
+     * arbitration cannot release the phone again while the command is in flight.
+     */
+    @JvmStatic
+    fun revokeSensor(serial: String): List<DirectSensorRoute> = revokeMatching { assigned ->
+        SensorIdentity.matches(assigned, serial)
+    }
+
+    /** Global Wear-off means no watch remains assigned to a sensor. */
+    @JvmStatic
+    fun revokeAllDirectSensors(): List<DirectSensorRoute> = revokeMatching { true }
+
+    private fun revokeMatching(matches: (String) -> Boolean): List<DirectSensorRoute> {
+        val shared = prefs() ?: return emptyList()
+        val snapshot = shared.all
+        val routes = snapshot.entries
+            .asSequence()
+            .filter { (key, value) -> key.startsWith(KEY_DIRECT) && value == true }
+            .mapNotNull { (key, _) ->
+                val nodeId = key.removePrefix(KEY_DIRECT).takeIf { it.isNotBlank() }
+                    ?: return@mapNotNull null
+                val assigned = (snapshot[KEY_SENSOR + nodeId] as? String)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: SensorIdentity.resolveMainSensor()
+                    ?: ""
+                if (!matches(assigned)) return@mapNotNull null
+                DirectSensorRoute(nodeId = nodeId)
+            }
+            .toList()
+        if (routes.isEmpty()) return routes
+        val editor = shared.edit()
+        routes.forEach { route ->
+            editor.putBoolean(KEY_DIRECT + route.nodeId, false)
+            editor.remove(KEY_SENSOR + route.nodeId)
+        }
+        editor.apply()
+        return routes
     }
 
     /** Dropped when routing is reset to defaults, so nothing stale is shown. */
@@ -43,6 +97,7 @@ object WearRoutingRequest {
         prefs()?.edit()
             ?.remove(KEY_DIRECT + nodeId)
             ?.remove(KEY_ENTER + nodeId)
+            ?.remove(KEY_SENSOR + nodeId)
             ?.apply()
     }
 }

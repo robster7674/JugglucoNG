@@ -35,12 +35,32 @@ object TrendEngine {
         Unknown
     }
 
+    /**
+     * Which arrow a rate in mg/dL per minute is. Named so that anything drawing an arrow
+     * from a rate this engine did not measure still lands on the same boundaries.
+     */
+    @JvmStatic
+    fun stateFor(velocity: Float): TrendState = when {
+        velocity > 2.0f -> TrendState.DoubleUp
+        velocity > 1.0f -> TrendState.SingleUp
+        velocity > 0.5f -> TrendState.FortyFiveUp
+        velocity > -0.5f -> TrendState.Flat
+        velocity > -1.0f -> TrendState.FortyFiveDown
+        velocity > -2.0f -> TrendState.SingleDown
+        else -> TrendState.DoubleDown
+    }
+
     data class TrendResult(
         val state: TrendState,
         val velocity: Float,     // mg/dL per minute
         val acceleration: Float, // Change in velocity
         val confidence: Float,   // 0.0 - 1.0 (based on data density)
-        val noiseLevel: Float = 0f // 0.0 - 1.0 (normalized CV, higher = noisier)
+        /** Mean squared residual of the quadratic fit, SSE/N, (mg/dL)^2. */
+        val noiseLevel: Float = 0f,
+        /** True only when the quadratic fit actually ran; false for every early return. */
+        val noiseValid: Boolean = false,
+        /** Points the noise fit used; 0 when no fit ran. */
+        val noiseSamples: Int = 0
     )
 
     /** Cadence the fixed 20 minute window was chosen for: Dexcom/Libre, one reading per 5 min. */
@@ -148,6 +168,44 @@ object TrendEngine {
     private const val DECAY_CADENCE_MULTIPLE = 5.0
 
     /**
+     * Recency-weighted least-squares slope shared by every current-state trend reader.
+     * [newestFirst] must already contain only the readings the caller wants in its window.
+     */
+    internal fun recencyWeightedSlope(
+        newestFirst: List<GlucosePoint>,
+        usableCount: Int = newestFirst.size,
+        valueMgDl: (GlucosePoint) -> Double
+    ): Float? {
+        val usable = usableCount.coerceIn(0, newestFirst.size)
+        if (usable < 2) return null
+
+        val tauMinutes = DECAY_CADENCE_MULTIPLE * cadenceMinutes(newestFirst)
+        if (!tauMinutes.isFinite() || tauMinutes <= 0.0) return null
+        val newestTs = newestFirst.first().timestamp
+        var sw = 0.0
+        var sx = 0.0
+        var sy = 0.0
+        var sxy = 0.0
+        var sxx = 0.0
+        for (i in 0 until usable) {
+            val point = newestFirst[i]
+            val xMinutes = (point.timestamp - newestTs) / 60000.0
+            val yMgDl = valueMgDl(point)
+            if (!yMgDl.isFinite()) return null
+            // xMinutes <= 0 going back, so this decays from 1 at the newest reading.
+            val weight = Math.exp(xMinutes / tauMinutes)
+            sw += weight
+            sx += weight * xMinutes
+            sy += weight * yMgDl
+            sxy += weight * xMinutes * yMgDl
+            sxx += weight * xMinutes * xMinutes
+        }
+        val denominator = sw * sxx - sx * sx
+        if (denominator <= 1e-6) return null
+        return ((sw * sxy - sx * sy) / denominator).toFloat().takeIf { it.isFinite() }
+    }
+
+    /**
      * Calculates the trend based on a list of historical points.
      * @param history List of glucose points, ordered by time descending (newest first).
      * @param isMmol Whether the input values are in mmol/L (true) or mg/dL (false).
@@ -192,13 +250,9 @@ object TrendEngine {
         // Use explicit flag
         val conversionFactor = if (isMmol) GlucoseFormatter.MGDL_PER_MMOL else 1.0f
 
-        // Collect values for noise calculation (in NATIVE units - no conversion!)
-        val rawValueList = mutableListOf<Float>()
-        validPoints.forEach { rawValueList.add(pointValue(it)) }
-
         // Velocity: recency-weighted least-squares slope over the window, in mg/dL per
         // minute. The window comes from the sensor's cadence ([trendWindowMillis]) and the
-        // weighting from [DECAY_CADENCE_MULTIPLE]; a fit reads the trend rather than the
+        // weighting from [recencyWeightedSlope]; a fit reads the trend rather than the
         // jitter, and the weighting stops it averaging a fresh turn against the plateau it
         // just left.
         //
@@ -218,34 +272,9 @@ object TrendEngine {
             }
         }
 
-        // Recency-weighted least squares — see [DECAY_CADENCE_MULTIPLE]. Weights replace the
-        // plain point count in every sum, so with a flat weight of 1 this is exactly the
-        // unweighted fit.
-        val tauMinutes = DECAY_CADENCE_MULTIPLE * cadenceMinutes(validPoints)
-        val newestTs = validPoints.first().timestamp
-        var sw = 0.0
-        var sx = 0.0
-        var sy = 0.0
-        var sxy = 0.0
-        var sxx = 0.0
-        for (i in 0 until usable) {
-            val p = validPoints[i]
-            val xMinutes = (p.timestamp - newestTs) / 60000.0
-            val yMgdl = (pointValue(p) * conversionFactor).toDouble()
-            // xMinutes <= 0 going back, so this decays from 1 at the newest reading.
-            val w = Math.exp(xMinutes / tauMinutes)
-            sw += w
-            sx += w * xMinutes
-            sy += w * yMgdl
-            sxy += w * xMinutes * yMgdl
-            sxx += w * xMinutes * xMinutes
-        }
-        val denominator = sw * sxx - sx * sx
-        val velocity = if (usable >= 2 && denominator > 1e-6) {
-            ((sw * sxy - sx * sy) / denominator).toFloat()
-        } else {
-            0f
-        }
+        val velocity = recencyWeightedSlope(validPoints, usable) {
+            (pointValue(it) * conversionFactor).toDouble()
+        } ?: 0f
 
         // Acceleration: Compare velocity of first half vs second half of window
         // (Rough approximation)
@@ -259,9 +288,10 @@ object TrendEngine {
         // - Curves (Turns/Humps) -> Parabola fits well -> Low Noise
         // - Jitter/Wobble -> Poor fit -> High Noise
         
-        val spanMillis = newestTs - validPoints.last().timestamp
-        val noiseLevel2: Float = if (rawValueList.size >= 4 && spanMillis > 0L) { // Need at least 4 points for Variance (N > Order+1)
-            val n = rawValueList.size
+        val newestTs = validPoints.first().timestamp
+        val spanMillis = newestTs - validPoints[usable - 1].timestamp
+        val noiseLevel2: Float? = if (usable >= 4 && spanMillis > 0L) { // Need at least 4 points for Variance (N > Order+1)
+            val n = usable
             // x is elapsed time, not the sample index. A quadratic fit is invariant under an
             // affine change of x, so for evenly spaced readings the two axes describe the same
             // parabola and report the same residuals — the number the signal-quality chip
@@ -275,7 +305,7 @@ object TrendEngine {
             // reads as jitter.
             val xScale = (n - 1).toFloat() / spanMillis
             val x = FloatArray(n) { (validPoints[it].timestamp - newestTs) * xScale }
-            val y = FloatArray(n) { rawValueList[it] * conversionFactor }
+            val y = FloatArray(n) { pointValue(validPoints[it]) * conversionFactor }
             
             // Calculate Sums
             var sx = 0.0; var sx2 = 0.0; var sx3 = 0.0; var sx4 = 0.0
@@ -336,32 +366,15 @@ object TrendEngine {
                      sumSqResid += resid * resid
                  }
                  
-                 // Error Variance = SSE / (Degrees of Freedom?)
-                 // xDrip's PolyTrendLine usually returns SSE / Count or similar.
-                 // Trial and error suggests pure Variance (SSE/N) or Unbiased (SSE/(N-3)).
-                 // Given user's "4.5" for hump match, let's try SSE / (N-3).
-                 // For N=5, N-3=2. Multiplier ~2.5x vs Variance.
-                 // Let's stick to standard Variance (SSE/N) * Scaling Factor 2.0 (To match xDrip mag).
-                 (sumSqResid / n).toFloat() * 1.0f  // No multiplier first, let's see. 
-                 // Wait, xDrip's errorVarience() is likely MSE. 
-                 // Let's start with basic MSE (SSE/N).
+                 // Error variance = SSE / N, in (mg/dL)^2.
                  (sumSqResid / n).toFloat()
-            } else 0f
-        } else 0f
-        val noiseLevel = noiseLevel2
+            } else null
+        } else null
 
-        // Map to State
-        val state = when {
-            velocity > 2.0 -> TrendState.DoubleUp
-            velocity > 1.0 -> TrendState.SingleUp
-            velocity > 0.5 -> TrendState.FortyFiveUp
-            velocity > -0.5 -> TrendState.Flat
-            velocity > -1.0 -> TrendState.FortyFiveDown
-            velocity > -2.0 -> TrendState.SingleDown
-            else -> TrendState.DoubleDown
-        }
-
-        return TrendResult(state, velocity, acceleration, 1.0f, noiseLevel)
+        return TrendResult(
+            stateFor(velocity), velocity, acceleration, 1.0f,
+            noiseLevel2 ?: 0f, noiseLevel2 != null,
+            if (noiseLevel2 != null) usable else 0
+        )
     }
 }
-

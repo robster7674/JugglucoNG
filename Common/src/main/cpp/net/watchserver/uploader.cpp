@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <ctime>
 #include <memory>
@@ -16,6 +17,7 @@
 #include "sensoren.hpp"
 #include "nums/numdata.hpp"
 #include "common.hpp"
+#include "nightscoutbacklog.hpp"
 extern Settings *settings;
 extern Sensoren *sensors;
 constexpr int HTTP_OK=200;
@@ -46,6 +48,7 @@ jstring jnightuploadEntries3url=nullptr;
 jstring jnightuploadTreatmentsurl=nullptr;
 jstring jnightuploadTreatments3url=nullptr;
 jstring jnightuploadDevicestatusurl=nullptr;
+jstring jnightuploadDevicestatus3url=nullptr;
 jstring jnightuploadsecret= nullptr;
 jclass nightscoutcalibrationclass=nullptr;
 static int lastNightUploadCode = 0;
@@ -53,13 +56,11 @@ static std::atomic<int> lastNightUploadResponseCode{0};
 static std::atomic<long long> lastNightUploadAttemptTime{0};
 static std::atomic<long long> lastNightUploadSuccessTime{0};
 static std::atomic<int> lastNightUploadWaitMinutes{0};
+static std::atomic<time_t> lastSensorStartAttempt{0};
 static bool lastNightUploadConfigError = false;
-struct NightUploadRange {
-    uint32_t start{};
-    uint32_t end{};
-    };
 static constexpr int maxRecentNightUploadSensors = 1024;
-static NightUploadRange recentNightUploads[maxRecentNightUploadSensors]{};
+static nightscout_backlog::RecentUploads<maxRecentNightUploadSensors> recentNightUploads;
+static nightscout_backlog::ResetRequest uploaderReset;
 /*
 void makeuploadurl(JNIEnv *env) {
         const int namelen=settings->data()->nightuploadnamelen;
@@ -138,9 +139,11 @@ static bool makeuploadurls(JNIEnv *env) {
     const bool entriesv3=makeuploadurl(env,R"(/api/v3/entries)",jnightuploadEntries3url);
     const bool treatmentsv1=makeuploadurl(env,R"(/api/v1/treatments)",jnightuploadTreatmentsurl);
     const bool treatmentsv3=makeuploadurl(env,R"(/api/v3/treatments)",jnightuploadTreatments3url);
-    //devicestatus carries the uploader battery only. A failure here must not hold back glucose,
-    //so it is built but deliberately left out of the readiness check.
+    //devicestatus carries the uploader battery and the journal IOB. A failure here must not hold
+    //back glucose, so both forms are built but deliberately left out of the readiness check: they
+    //can only fail on the same base URL that entries and treatments already gate on.
     makeuploadurl(env,R"(/api/v1/devicestatus)",jnightuploadDevicestatusurl);
+    makeuploadurl(env,R"(/api/v3/devicestatus)",jnightuploadDevicestatus3url);
     return entriesv1&&entriesv3&&treatmentsv1&&treatmentsv3;
     }
 
@@ -235,7 +238,9 @@ bool inituploader(JNIEnv *env) {
     return true;
        }
 
-static int getNightscoutCalibrationOverrideForItem(SensorGlucoseData *sens,const char *sensorname,int autoMgdl,int rawCurrent,long long timestampMillis) {
+static int getNightscoutCalibrationOverrideForItem(SensorGlucoseData *sens,const char *sensorname,int autoMgdl,int rawCurrent,long long timestampMillis,bool primaryIsResolved) {
+    if(primaryIsResolved)
+        return autoMgdl;
     if(nightscoutcalibrationclass==nullptr)
         return 0;
     auto env=getenv();
@@ -251,7 +256,8 @@ static int getNightscoutCalibrationOverrideForItem(SensorGlucoseData *sens,const
             env->ExceptionClear();
         return 0;
         }
-    auto jsensor=env->NewStringUTF(sensorname);
+    const std::string sensorId(sens->sensid());
+    auto jsensor=env->NewStringUTF(sensorId.c_str());
     const auto *info=sens->getinfo();
     const int viewMode=info?info->viewMode:0;
     const int overrideValue=env->CallStaticIntMethod(
@@ -279,41 +285,63 @@ static bool isNightUploadAccepted(const int res) {
     return isNightUploadSuccess(res) || res==HTTP_CONFLICT;
     }
 
-static NightUploadRange *getRecentNightUploadRange(const int sensorid,const bool ensure=false) {
-    if(sensorid<0 || sensorid>=maxRecentNightUploadSensors)
-        return nullptr;
-    auto *range=&recentNightUploads[sensorid];
-    if(!ensure && !range->start && !range->end)
-        return nullptr;
-    return range;
-    }
-
-static void rememberRecentNightUpload(const int sensorid,const uint32_t start,const uint32_t end) {
-    if(!start || !end)
-        return;
-    auto *range=getRecentNightUploadRange(sensorid,true);
-    if(!range)
-        return;
-    if(!range->start || start<range->start)
-        range->start=start;
-    if(end>range->end)
-        range->end=end;
+//`before` is the time of the reading just ahead of `tim` on that sensor, 0 when not known.
+static void rememberRecentNightUpload(const int sensorid,const uint32_t tim,const uint32_t before) {
+    recentNightUploads.remember(sensorid,tim,before);
     }
 
 static void pruneRecentNightUpload(const int sensorid,const uint32_t tim) {
-    auto *range=getRecentNightUploadRange(sensorid);
-    if(!range)
-        return;
-    if(range->end && range->end+600<tim) {
-        *range={};
-        }
+    recentNightUploads.prune(sensorid,tim);
     }
 
 static bool isRecentNightUploadCovered(const int sensorid,const uint32_t tim) {
-    const auto *range=getRecentNightUploadRange(sensorid);
-    if(!range)
+    return recentNightUploads.covered(sensorid,tim);
+    }
+
+//"Fewer readings" for sent readings: seconds between readings sent to Nightscout, 0 for every
+//reading. Every other exchange output is thinned in Java (ExchangeOutputPolicy); without this the
+//uploader posted every reading of a 1-minute sensor. Uploader thread only, refreshed once per pass.
+static int uploadIntervalSeconds=0;
+
+//Whether "Fewer readings" holds the reading at pos back. The rule ExchangeUpdateGate applies to the
+//other outputs: the first reading of each interval, counted on the reading's own time, is sent and
+//the rest of that interval is not. It depends on the stored readings only, so the live upload, a
+//history pass, a resend and a conflict retry all pick the same readings.
+//Read-only: never calls ScanData::valid(), which patches a zero timestamp.
+static bool isThinnedOutUpload(std::span<const ScanData> gdata,const int pos) {
+    if(uploadIntervalSeconds<=0||pos<=0||pos>=(int)gdata.size())
         return false;
-    return range->start && tim>=range->start && tim<=range->end;
+    const uint32_t tim=gdata[pos].gettime();
+    if(!tim)
+        return false;
+    const uint32_t intervalStart=tim-tim%(uint32_t)uploadIntervalSeconds;
+    constexpr int lookback=64;
+    for(int i=pos-1;i>=0&&i>=pos-lookback;--i) {
+        const ScanData &el=gdata[i];
+        const uint32_t eltime=el.gettime();
+        if(!eltime)
+            continue;
+        if(eltime<intervalStart)
+            return false;
+        if(const int g=el.getmgdL();g>0&&g<552)
+            return true;
+        }
+    return false;
+    }
+
+//The reading ahead of position `iter`, as far back as a few invalid ones allow. A reading sent
+//ahead of the cursor only extends the range kept for the sensor when it directly follows the
+//range's end, so a guess here would claim a reading was sent that never was. A reading "Fewer
+//readings" held back is returned as well: it was not sent, so the range must not span it, or it
+//would count as sent once the setting is turned off.
+static uint32_t previousUploadTime(std::span<const ScanData> gdata,const int iter,const uint32_t mintime) {
+    constexpr int lookback=64;
+    for(int pos=iter-1;pos>=0&&pos>=iter-lookback;--pos) {
+        const ScanData &el=gdata[pos];
+        if(el.valid(pos)&&el.gettime()>mintime)
+            return el.gettime();
+        }
+    return 0;
     }
 
 static uint16_t loadNightiter(const SensorGlucoseData *sens) {
@@ -340,8 +368,8 @@ static void reset() {
     const int last=sensors->last();
     settings->data()->nightsensor=0;
     settings->data()->lastuploadtime=0;
-    for(auto &range:recentNightUploads)
-        range={};
+    recentNightUploads.clear();
+    lastSensorStartAttempt=0;
     for(int sensorid=0;sensorid<=last;sensorid++) {
         if(SensorGlucoseData *sens=sensors->getSensorData(sensorid)) {
             __atomic_store_n(&sens->getinfo()->nightiter,0,__ATOMIC_RELAXED);
@@ -357,7 +385,8 @@ static int nightupload(jstring jnightuploadurl,const char *data,int len,bool put
         lastNightUploadConfigError = true;
         return -2;
         }
-    const static jmethodID  upload=getenv()->GetStaticMethodID(nightpostclass,"upload","(Ljava/lang/String;[BLjava/lang/String;Z)I");
+    const static jmethodID upload=getenv()->GetStaticMethodID(
+        nightpostclass,"uploadNative","(Ljava/lang/String;[BLjava/lang/String;Z)I");
     auto env=getenv();
     jbyteArray uit=env->NewByteArray(len);
         env->SetByteArrayRegion(uit, 0, len,(const jbyte *)data);
@@ -387,8 +416,15 @@ int nightuploadTreatments(const char *data,int len) {
 int nightuploadTreatments3(const char *data,int len) {
     return nightupload(jnightuploadTreatments3url,data,len,false);
     }
-static bool queueNightuploadDevicestatus(const char *data,int len) {
-    if(jnightuploadDevicestatusurl==nullptr || nightpostclass==nullptr)
+//The endpoint follows the configured API version, like entries and treatments do. v1 and v3
+//disagree on more than the path: v3 takes a single document rather than an array and rejects one
+//without an "app" field, so the callers build the matching shape for devicestatusIsV3().
+static bool devicestatusIsV3() {
+    return settings->data()->nightscoutV3 && jnightuploadDevicestatus3url!=nullptr;
+    }
+
+static bool queueNightuploadAsync(jstring url,const char *data,int len,const bool sensorStart=false) {
+    if(url==nullptr || nightpostclass==nullptr)
         return false;
     auto env=getenv();
     if(env==nullptr)
@@ -398,7 +434,13 @@ static bool queueNightuploadDevicestatus(const char *data,int len) {
         "uploadDeviceStatusAsync",
         "(Ljava/lang/String;[BLjava/lang/String;Z)Z"
     );
-    if(uploadAsync==nullptr) {
+    const static jmethodID sensorAsync=env->GetStaticMethodID(
+        nightpostclass,
+        "uploadSensorStartAsync",
+        "(Ljava/lang/String;[BLjava/lang/String;Z)Z"
+    );
+    const auto method=sensorStart?sensorAsync:uploadAsync;
+    if(method==nullptr) {
         if(env->ExceptionCheck())
             env->ExceptionClear();
         LOGSTRING("Nightscout device-status async method unavailable\n");
@@ -415,8 +457,8 @@ static bool queueNightuploadDevicestatus(const char *data,int len) {
         }
     const jboolean queued=env->CallStaticBooleanMethod(
         nightpostclass,
-        uploadAsync,
-        jnightuploadDevicestatusurl,
+        method,
+        url,
         payload,
         jnightuploadsecret,
         JNI_FALSE
@@ -472,13 +514,29 @@ static bool uploadDeviceStatus() {
         return true;
     char buf[256];
     char *ptr=buf;
-    addar(ptr,R"([{"device":"JugglucoNG","created_at":")");
+    const bool v3=devicestatusIsV3();
+    //Same battery document either way; only the wrapper differs. v3 takes the document on its
+    //own and refuses one without "app" ("Bad or missing app field"), where v1 takes an array
+    //and ignores the field.
+    if(v3) {
+        addar(ptr,R"({"app":"JugglucoNG","device":"JugglucoNG","date":)");
+        addjsonint(ptr,(long long)nu*1000LL);
+        addar(ptr,R"(,"utcOffset":0,"created_at":")");
+        }
+    else {
+        addar(ptr,R"([{"device":"JugglucoNG","created_at":")");
+        }
     addNightscoutDateStringGMT(ptr,time(nullptr));
     addar(ptr,R"(","uploader":{"battery":)");
     addjsonint(ptr,battery);
-    addar(ptr,R"(,"type":"PHONE"}}])");
+    //addar takes the literal by array reference, so the two shapes cannot share one call.
+    if(v3)
+        addar(ptr,R"(,"type":"PHONE"}})");
+    else
+        addar(ptr,R"(,"type":"PHONE"}}])");
     *ptr='\0';
-    const bool queued=queueNightuploadDevicestatus(buf,ptr-buf);
+    jstring url=v3?jnightuploadDevicestatus3url:jnightuploadDevicestatusurl;
+    const bool queued=queueNightuploadAsync(url,buf,ptr-buf);
     LOGGER("Nightscout device-status battery=%d queued=%d\n",battery,queued);
     return queued;
     }
@@ -512,25 +570,132 @@ static void uploadIobDeviceStatus() {
     }
 
 
+static bool isNightscoutFollowerSensor(const SensorGlucoseData *sens);
+
+//"Sensor Start" treatments so Nightscout's sage plugin shows the sensor age. One per sensor
+//started in the last 30 days. It's fine to send this treatment repeatedly since Nightscout
+//deduplicates it.
+static int nextSensorStartIndex=-1;
+static void uploadSensorStarts(const bool useV3) {
+    jstring url=useV3?jnightuploadTreatments3url:jnightuploadTreatmentsurl;
+    if(nightpostclass==nullptr || url==nullptr)
+        return;
+    const time_t nu=time(nullptr);
+    const time_t lastAttempt=lastSensorStartAttempt.load();
+    if(lastAttempt && nu>=lastAttempt && nu-lastAttempt<devicestatusintervalsecs)
+        return;
+    auto env=getenv();
+    if(env==nullptr)
+        return;
+    const static jmethodID enabledmid=env->GetStaticMethodID(nightpostclass,"getUploadSensorStart","()Z");
+    const static jmethodID labelmid=env->GetStaticMethodID(nightpostclass,"getSensorStartLabel","(Ljava/lang/String;)Ljava/lang/String;");
+    const static jmethodID starttimemid=env->GetStaticMethodID(nightpostclass,"getSensorStartTime","(Ljava/lang/String;JI)J");
+    if(enabledmid==nullptr || labelmid==nullptr || starttimemid==nullptr) {
+        if(env->ExceptionCheck())
+            env->ExceptionClear();
+        return;
+        }
+    const jboolean enabled=env->CallStaticBooleanMethod(nightpostclass,enabledmid);
+    if(env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return;
+        }
+    if(!enabled)
+        return;
+    const uint32_t oldest=nu-30*24*60*60;
+    const int last=sensors->last();
+    if(last<0) return;
+    if(nextSensorStartIndex<0 || nextSensorStartIndex>last) nextSensorStartIndex=last;
+    for(int checked=0,sensorid=nextSensorStartIndex;checked<=last;
+        ++checked,sensorid=sensorid>0?sensorid-1:last) {
+        const SensorGlucoseData *sens=sensors->getSensorData(sensorid);
+        if(!sens || !sens->getinfo() || isNightscoutFollowerSensor(sens))
+            continue;
+        const auto *info=sens->getinfo();
+        const unsigned family=info->managedFamilyCode();
+        uint32_t start=sens->getstarttime();
+        if(!start || start<oldest || start>nu+3600)
+            continue;
+        const std::string sensorId(sens->sensid());
+        jstring startid=env->NewStringUTF(sensorId.c_str());
+        if(!startid) return;
+        const jlong resolved=env->CallStaticLongMethod(
+            nightpostclass,starttimemid,startid,static_cast<jlong>(start),static_cast<jint>(family));
+        env->DeleteLocalRef(startid);
+        if(env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return;
+            }
+        if(resolved<=0)
+            continue;
+        start=static_cast<uint32_t>(resolved);
+        if(start<oldest || start>nu+3600)
+            continue;
+        const std::string_view serial=sens->showsensorname();
+        const std::string_view sid=sens->sensid();
+        jstring jid=env->NewStringUTF(sensorId.c_str());
+        if(!jid) return;
+        auto jlabel=static_cast<jstring>(env->CallStaticObjectMethod(nightpostclass,labelmid,jid));
+        env->DeleteLocalRef(jid);
+        if(env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return;
+            }
+        if(!jlabel) return;
+        const char *labelChars=env->GetStringUTFChars(jlabel,nullptr);
+        if(!labelChars) {
+            env->DeleteLocalRef(jlabel);
+            return;
+            }
+        const std::string label(labelChars);
+        env->ReleaseStringUTFChars(jlabel,labelChars);
+        env->DeleteLocalRef(jlabel);
+        // JSON escaping can expand each input byte to six bytes.
+        std::vector<char> buf(256+6*(label.size()+serial.size()+std::min(sid.size(),size_t{64})));
+        char *ptr=buf.data();
+        if(!useV3)
+            *ptr++='[';
+        addar(ptr,R"({"eventType":"Sensor Start","created_at":")");
+        addNightscoutDateStringGMT(ptr,start);
+        addar(ptr,R"(","date":)");
+        addjsonint(ptr,(long long)start*1000LL);
+        addar(ptr,R"(,"enteredBy":"JugglucoNG","app":"JugglucoNG","notes":")");
+        addjsonescaped(ptr,label);
+        *ptr++=' ';
+        addjsonescaped(ptr,serial);
+        addar(ptr,R"(","identifier":"sensorstart-)");
+        addjsonescaped(ptr,sid.substr(0,64));
+        addar(ptr,R"("})");
+        if(!useV3)
+            *ptr++=']';
+        *ptr='\0';
+        if(queueNightuploadAsync(url,buf.data(),ptr-buf.data(),true)) {
+            lastSensorStartAttempt=nu;
+            nextSensorStartIndex=sensorid>0?sensorid-1:last;
+            }
+        return;
+        }
+    }
+
+
 extern double     calibrateONEtest(const SensorGlucoseData *sens,const ScanData &value);
 extern double getdelta(float change);
 extern std::string_view getdeltaname(float change);
-extern int mkv1streamid(char *outiter,const sensorname_t *name,int num);
 
-//Every other exchange output gets the data-smoothing average applied in Java, by
+//Every other exchange output gets data smoothing applied in Java, by
 //CurrentDisplaySource.resolveCurrentForExchange. The Nightscout uploader builds its
-//entries here, straight from the stored polls, so it has to run the same average
+//entries here, straight from the stored polls, so it has to run the same filter
 //itself or Nightscout stays the one destination carrying unsmoothed values.
 //Read/written by the uploader thread only, refreshed once per upload pass so a
 //120-item backfill chunk does not cross into Java per sample.
 static int uploadSmoothingSeconds=0;
 
-//Mirrors DataSmoothing.smoothNativePoints: an unweighted mean of every stored
-//sample within +/-window/2 of the sample's own timestamp. Returns 0 (meaning
-//"keep the stored value") when smoothing is off or nothing else falls in the
-//window. The newest sample therefore only averages older neighbours, exactly as
-//the live value does on the Java side. Polls are time-ordered, so an empty slot
-//or a sample past the window ends the walk.
+//Mirrors GlucoseSmoothing.smoothLane: complete windows use their centred mean;
+//when a series boundary clips the window, a degree-1 time regression is evaluated
+//at the sample timestamp and clamped to the measured range. Returns 0 (meaning
+//"keep the stored value") when smoothing is off or fewer than two valid samples
+//fall in the window. Polls are time-ordered, so an empty slot or a sample past the
+//window ends the walk.
 template <class Getvalue>
 static int smoothPollWindow(std::span<const ScanData> gdata,const int pos,Getvalue getvalue) {
     if(uploadSmoothingSeconds<=0||pos<0||pos>=(int)gdata.size())
@@ -539,33 +704,88 @@ static int smoothPollWindow(std::span<const ScanData> gdata,const int pos,Getval
     const uint32_t half=(uint32_t)uploadSmoothingSeconds/2;
     if(!tim||!half||getvalue(pos)<=0)
         return 0;
-    double sum=0.0;
+    const uint64_t minTime=tim>=half?tim-half:0;
+    const uint64_t maxTime=(uint64_t)tim+half;
+    double sumX=0.0;
+    double sumY=0.0;
+    double sumXX=0.0;
+    double sumXY=0.0;
     int count=0;
-    for(int i=pos;i>=0;--i) {
+    int measuredMin=INT_MAX;
+    int measuredMax=INT_MIN;
+    bool leftClipped=false;
+    bool rightClipped=false;
+    int i=pos;
+    for(;i>=0;--i) {
         const uint32_t eltime=gdata[i].gettime();
-        if(!eltime||eltime+half<tim)
+        if(!eltime) {
+            leftClipped=true;
+            break;
+            }
+        if(eltime<minTime)
             break;
         if(const int val=getvalue(i);val>0) {
-            sum+=val;
+            const double x=(double)((int64_t)eltime-(int64_t)tim);
+            sumX+=x;
+            sumY+=val;
+            sumXX+=x*x;
+            sumXY+=x*val;
+            measuredMin=std::min(measuredMin,val);
+            measuredMax=std::max(measuredMax,val);
             ++count;
             }
         }
-    for(int i=pos+1;i<(int)gdata.size();++i) {
+    if(i<0)
+        leftClipped=gdata.empty()||gdata.front().gettime()>minTime;
+    i=pos+1;
+    for(;i<(int)gdata.size();++i) {
         const uint32_t eltime=gdata[i].gettime();
-        if(!eltime||eltime>tim+half)
+        if(!eltime) {
+            rightClipped=true;
+            break;
+            }
+        if(eltime>maxTime)
             break;
         if(const int val=getvalue(i);val>0) {
-            sum+=val;
+            const double x=(double)((int64_t)eltime-(int64_t)tim);
+            sumX+=x;
+            sumY+=val;
+            sumXX+=x*x;
+            sumXY+=x*val;
+            measuredMin=std::min(measuredMin,val);
+            measuredMax=std::max(measuredMax,val);
             ++count;
             }
         }
-    return count>1?(int)lround(sum/count):0;
+    if(i>=(int)gdata.size())
+        rightClipped=gdata.empty()||gdata.back().gettime()<maxTime;
+    if(count<=1)
+        return 0;
+    if(!leftClipped&&!rightClipped)
+        return (int)lround(sumY/count);
+
+    const double denominator=count*sumXX-sumX*sumX;
+    if(denominator<=1e-12)
+        return (int)lround(sumY/count);
+    const double slope=(count*sumXY-sumX*sumY)/denominator;
+    const double fitted=(sumY-slope*sumX)/count;
+    if(!std::isfinite(fitted))
+        return (int)lround(sumY/count);
+    return (int)lround(std::clamp(fitted,(double)measuredMin,(double)measuredMax));
     }
 
 //Deliberately never calls ScanData::valid(): that patches a zero timestamp from the
 //preceding entry as a side effect, which a read-only averaging pass must not do.
 static int smoothedUploadMgdl(std::span<const ScanData> gdata,const int pos) {
-    return smoothPollWindow(gdata,pos,[gdata](const int i) {
+    // A resolved primary already matches live publishing. Keep the upstream
+    // final value in both upload paths, even when stock history is smoothed.
+    if(pos<0||pos>=(int)gdata.size()||gdata[pos].hasResolvedGlucose())
+        return 0;
+    return smoothPollWindow(gdata,pos,[gdata,pos](const int i) {
+        // An upgrade can leave both stock and final samples in this window.
+        // Average only the representation to which the caller's calibration applies.
+        if(gdata[i].hasResolvedGlucose()!=gdata[pos].hasResolvedGlucose())
+            return 0;
         const int g=gdata[i].getmgdL();
         return (g>0&&g<552)?g:0;
         });
@@ -579,27 +799,66 @@ static int smoothedUploadRaw(const SensorGlucoseData *sens,std::span<const ScanD
         });
     }
 
+//The mg/dL the reading at pos is uploaded with, by both entry formats: the stored value smoothed
+//and calibrated, then resolved by NightscoutCalibration to the lane and calibration the sensor's
+//view mode selects.
+//Average before calibrating, not after: calibrateONE is affine in the value, so this yields the
+//same series the app's own smoothed display and broadcasts carry. getRawForPoll indexes by pointer
+//offset from the polls base, so it is handed the stored reading, never the patched copy.
+static int uploadValueMgdl(SensorGlucoseData *sens,const char *sensornameStr,std::span<const ScanData> gdata,const int pos) {
+    const ScanData &item=gdata[pos];
+    const int rawSmoothed=smoothedUploadRaw(sens,gdata,pos);
+    const int rawCurrent=rawSmoothed>0?rawSmoothed:sens->getRawForPoll(&item);
+    ScanData smoothed=item;
+    if(const int avg=smoothedUploadMgdl(gdata,pos);avg>0)
+        smoothed.setmgdL(avg);
+    int autoMgdl=smoothed.getmgdL();
+    if(double calibrated=calibrateONEtest(sens,smoothed);!isnan(calibrated))
+        autoMgdl=(int)round(calibrated);
+    const int mgdL=getNightscoutCalibrationOverrideForItem(sens,sensornameStr,autoMgdl,rawCurrent,
+        item.gettime()*1000LL,item.hasResolvedGlucose());
+    return mgdL>0?mgdL:autoMgdl;
+    }
+
+//Delta and direction for the reading at pos, uploaded with value `mgdL`. With smoothing on for sent
+//readings the value is smoothed, but the stored rate is the sensor's own or one derived at ingest
+//from two unsmoothed readings four minutes apart. On a noisy 1-minute stream that rate swings up
+//and down while the values it goes out with rise steadily. Every other exchange output takes its
+//arrow from the smoothed series (CurrentDisplaySource.resolveArrowRate), so the rate is derived
+//here from the values actually uploaded, over the span derivechangeforsample uses: the same lane
+//and calibration as the sgv, whichever the view mode selects. Final values supplied by another
+//app are never smoothed, so they keep their stored rate.
+static float uploadChange(SensorGlucoseData *sens,const char *sensornameStr,std::span<const ScanData> gdata,const int pos,const int mgdL) {
+    const ScanData &item=gdata[pos];
+    if(uploadSmoothingSeconds<=0||item.hasResolvedGlucose()||pos<=0||mgdL<=0)
+        return effectivechange(gdata,pos,item);
+    const uint32_t tim=item.gettime();
+    for(int i=pos-1;i>=0;--i) {
+        const ScanData &prev=gdata[i];
+        const uint32_t prevtime=prev.gettime();
+        const int prevmgdl=prev.getmgdL();
+        if(!prevtime||prevmgdl<=0||prevmgdl>=552||tim<=prevtime)
+            continue;
+        if(tim-prevtime>maxderivegapsecs)
+            break;
+        if(tim-prevtime<minderivegapsecs||prev.hasResolvedGlucose())
+            continue;
+        const float rate=deriveChangeMgdlPerMinute(uploadValueMgdl(sens,sensornameStr,gdata,i),prevtime,mgdL,tim);
+        if(!std::isnan(rate))
+            return rate;
+        }
+    return effectivechange(gdata,pos,item);
+    }
+
 //gdata/pos locate item inside the poll series so a rate can be derived when the driver reported
 //none (AiDex, Libre 3 backfill). Without it those sensors upload direction:"" and delta:0 forever.
-template <class T> int mkuploaditem(SensorGlucoseData *sens,char *buf,const sensorname_t *sensorname,const T &item,std::span<const ScanData> gdata,const int pos,const bool includeId=false,const bool trailingComma=true) {
+template <class T> int mkuploaditem(SensorGlucoseData *sens,char *buf,const sensorname_t *sensorname,const T &item,std::span<const ScanData> gdata,const int pos,const bool trailingComma=true) {
     const time_t tim=item.gettime();
     const std::string_view sensornameView=fixedsensorview(sensorname);
     char sensornameStr[64];
     copyfixedsensorname(sensornameStr,sizeof(sensornameStr),sensorname);
-    const int rawSmoothed=smoothedUploadRaw(sens,gdata,pos);
-    const int rawCurrent=rawSmoothed>0?rawSmoothed:sens->getRawForPoll(&item);
-    //Average before calibrating, not after: calibrateONE is affine in the value, so
-    //this yields the same series the app's own smoothed display and broadcasts carry.
-    ScanData smoothed=item;
-    if(const int avg=smoothedUploadMgdl(gdata,pos);avg>0)
-        smoothed.g=avg;
-    int autoMgdl=smoothed.getmgdL();
-    if(double calibrated=calibrateONEtest(sens,smoothed);!isnan(calibrated))
-        autoMgdl=(int)round(calibrated);
-    int mgdL=getNightscoutCalibrationOverrideForItem(sens,sensornameStr,autoMgdl,rawCurrent,tim*1000LL);
-    if(mgdL<=0)
-        mgdL=autoMgdl;
-    const float change=effectivechange(gdata,pos,item);
+    const int mgdL=uploadValueMgdl(sens,sensornameStr,gdata,pos);
+    const float change=uploadChange(sens,sensornameStr,gdata,pos,mgdL);
     const std::string_view directionlabel=getdeltaname(change);
     double delta=getdelta(change);
     char *out=buf;
@@ -620,11 +879,9 @@ template <class T> int mkuploaditem(SensorGlucoseData *sens,char *buf,const sens
     addar(out,R"(,"unfiltered":)");
     addjsonint(out,mgdL*1000LL);
     addar(out,R"(,"rssi":100)");
-    if(includeId) {
-        addar(out,R"(,"_id":")");
-        out+=mkv1streamid(out,sensorname,item.getid());
-        addar(out,R"(")");
-        }
+    addar(out,R"(,"identifier":")");
+    out+=mksgvidentifier(out,sens->sensid(),tim);
+    addar(out,R"(")");
     if(trailingComma)
         addar(out,R"(},)");
     else
@@ -653,93 +910,81 @@ extern  const int nighttimeback;
 const int nighttimeback=60*60*24*30;
 
 static bool uploadRecentV1(const int sensorid,SensorGlucoseData *sens,const sensorname_t *sensorname,std::span<const ScanData> gdata,const uint32_t mintime) {
-    uint32_t newest=0;
-    uint32_t oldest=0;
     for(int iter=gdata.size()-1;iter>=0;--iter) {
         const ScanData &el=gdata[iter];
-        if(!el.valid(iter) || el.gettime()<=mintime)
+        if(!el.valid(iter) || el.gettime()<=mintime || isThinnedOutUpload(gdata,iter))
             continue;
-        pruneRecentNightUpload(sensorid,el.gettime());
+        //Not pruned here: the newest reading is far ahead of the cursor, and a range is only
+        //finished with once the cursor has passed it.
         if(isRecentNightUploadCovered(sensorid,el.gettime()))
             return true;
         char buf[512];
         char *ptr=buf;
         *ptr++='[';
-        ptr+=mkuploaditem(sens,ptr,sensorname,el,gdata,iter,true,false);
+        ptr+=mkuploaditem(sens,ptr,sensorname,el,gdata,iter,false);
         *ptr++=']';
         *ptr='\0';
         const int res=nightuploadEntries(buf,ptr-buf);
         if(!isNightUploadAccepted(res))
             return false;
-        newest=el.gettime();
-        oldest=el.gettime();
-        break;
+        rememberRecentNightUpload(sensorid,el.gettime(),previousUploadTime(gdata,iter,mintime));
+        return true;
         }
-    if(oldest && newest)
-        rememberRecentNightUpload(sensorid,oldest,newest);
     return true;
     }
 
-static bool uploadV1ChunkIndividually(const int sensorid,SensorGlucoseData *sens,const sensorname_t *sensorname,std::span<const ScanData> gdata,const int startiter,const int chunkend,const uint32_t mintime) {
-    for(int iter=startiter;iter<chunkend;iter++) {
-        const ScanData &el=gdata[iter];
-        if(!el.valid(iter) || el.gettime()<=mintime)
-            continue;
-        pruneRecentNightUpload(sensorid,el.gettime());
-        if(isRecentNightUploadCovered(sensorid,el.gettime()))
-            continue;
-        char buf[512];
-        char *ptr=buf;
-        *ptr++='[';
-        ptr+=mkuploaditem(sens,ptr,sensorname,el,gdata,iter,true,false);
-        *ptr++=']';
-        *ptr='\0';
-        const int res=nightuploadEntries(buf,ptr-buf);
-        if(!isNightUploadAccepted(res))
-            return false;
-        }
-    return true;
+/* Whether a live reading, or the end of the thread, is waiting. Asked after every request that
+   went out, so a pass over a long history gives way within one request. Defined next to the
+   condition it reads. */
+static bool liveWakePending();
+
+/* The server rejected an array of readings because one of them is already there. Send them one
+   by one instead, each its own request and each a place to give way to a live reading: up to
+   120 of them would otherwise go out before it. The cursor moves with every reading, so a pass
+   that stops here starts at the next one. */
+static nightscout_backlog::Turn uploadV1ChunkIndividually(const int sensorid,SensorGlucoseData *sens,const sensorname_t *sensorname,std::span<const ScanData> gdata,const int startiter,const int chunkend,const uint32_t mintime) {
+    using namespace nightscout_backlog;
+    return drainEach(startiter,chunkend,
+        [&]()->int {return loadNightiter(sens);},
+        [&](const int iter)->Item {
+            const ScanData &el=gdata[iter];
+            if(!el.valid(iter) || el.gettime()<=mintime || isThinnedOutUpload(gdata,iter))
+                return Item::skip;
+            pruneRecentNightUpload(sensorid,el.gettime());
+            if(isRecentNightUploadCovered(sensorid,el.gettime()))
+                return Item::covered;
+            char buf[512];
+            char *ptr=buf;
+            *ptr++='[';
+            ptr+=mkuploaditem(sens,ptr,sensorname,el,gdata,iter,false);
+            *ptr++=']';
+            *ptr='\0';
+            const int res=nightuploadEntries(buf,ptr-buf);
+            return isNightUploadAccepted(res)?Item::sent:Item::refused;
+            },
+        [&](const int next) {advanceNightiter(sens,next);},
+        liveWakePending);
     }
 
 static const char *writeNightscoutV3UploadEntry(char *buf,SensorGlucoseData *sens,const sensorname_t *sensorname,const ScanData *el,std::span<const ScanData> gdata,const int pos) {
-extern char * writev3entry(char *outin,const ScanData *val, const sensorname_t *sensorname,bool server=true);
+extern char * writev3entry(char *outin,const ScanData *val, const sensorname_t *sensorname,bool server=true,
+	const std::string_view &uploadid={});
     char sensornameStr[64];
     copyfixedsensorname(sensornameStr,sizeof(sensornameStr),sensorname);
-    //Average before calibrating, not after: calibrateONE is affine in the value, so
-    //this yields the same series the app's own smoothed display and broadcasts carry.
-    ScanData smoothed=*el;
-    if(const int avg=smoothedUploadMgdl(gdata,pos);avg>0)
-        smoothed.g=avg;
-    int autoMgdl=smoothed.getmgdL();
-    if(double calibrated=calibrateONEtest(sens,smoothed);!isnan(calibrated))
-        autoMgdl=(int)round(calibrated);
-    //getRawForPoll indexes by pointer offset from the polls base, so it must see the original el,
-    //never the patched copy above or below.
-    const int rawSmoothed=smoothedUploadRaw(sens,gdata,pos);
-    const int overrideValue=getNightscoutCalibrationOverrideForItem(
-        sens,
-        sensornameStr,
-        autoMgdl,
-        rawSmoothed>0?rawSmoothed:sens->getRawForPoll(el),
-        el->gettime()*1000LL
-    );
+    const int mgdL=uploadValueMgdl(sens,sensornameStr,gdata,pos);
     ScanData outel=*el;
-    if(overrideValue>0)
-        outel.g=overrideValue;
-    else
-        outel.g=autoMgdl;
-    outel.ch=effectivechange(gdata,pos,*el);
-    return writev3entry(buf,&outel,sensorname,false);
+    outel.setmgdL(mgdL);
+    outel.ch=uploadChange(sens,sensornameStr,gdata,pos,mgdL);
+    return writev3entry(buf,&outel,sensorname,false,sens->sensid());
     }
 
 static bool uploadRecentV3(const int sensorid,SensorGlucoseData *sens,const sensorname_t *sensorname,std::span<const ScanData> gdata,const uint32_t mintime) {
-    uint32_t newest=0;
-    uint32_t oldest=0;
     for(int iter=gdata.size()-1;iter>=0;--iter) {
         const ScanData &el=gdata[iter];
-        if(!el.valid(iter) || el.gettime()<=mintime)
+        if(!el.valid(iter) || el.gettime()<=mintime || isThinnedOutUpload(gdata,iter))
             continue;
-        pruneRecentNightUpload(sensorid,el.gettime());
+        //Not pruned here: the newest reading is far ahead of the cursor, and a range is only
+        //finished with once the cursor has passed it.
         if(isRecentNightUploadCovered(sensorid,el.gettime()))
             return true;
         char buf[320];
@@ -747,155 +992,148 @@ static bool uploadRecentV3(const int sensorid,SensorGlucoseData *sens,const sens
         const int res=nightuploadEntries3(buf,ptr-buf);
         if(!isNightUploadAccepted(res))
             return false;
-        newest=el.gettime();
-        oldest=el.gettime();
-        break;
+        rememberRecentNightUpload(sensorid,el.gettime(),previousUploadTime(gdata,iter,mintime));
+        return true;
         }
-    if(oldest && newest)
-        rememberRecentNightUpload(sensorid,oldest,newest);
     return true;
     }
 
-static bool uploadCGM3(const bool prioritizeRecent=false) {
-    LOGSTRING("upload\n");
-    uploadSmoothingSeconds=getExchangeSmoothingSeconds();
-    int last=sensors->last();
-    if(last<0) {
-        LOGAR("No sensors");
-        return true;
+//nightsensor persists across restarts and sensor rotations. An index cached for a
+//removed sensor stays past sensors->last() indefinitely, and the upload loops below
+//then visit zero sensors while reporting success: glucose silently stops reaching
+//Nightscout while device-status and treatments keep working, and an ordinary Resend
+//(wakeall) never clears the stale value. Re-seed whenever the cached index is unset
+//or out of range so a pass always covers the live sensor list.
+static int resolveNightStartSensor(const int last,const uint32_t mintime) {
+    const int cached=settings->data()->nightsensor;
+    if(!cached||cached>last) {
+        const int reseeded=sensors->firstafter(mintime);
+        if(reseeded!=cached)
+            LOGGER("nightsensor %d out of range (last=%d), reseeding to %d\n",cached,last,reseeded);
+        settings->data()->nightsensor=reseeded;
+        return reseeded;
         }
-    time_t nu=time(nullptr);
-    uint32_t mintime=nu-nighttimeback;
-    if(!settings->data()->nightsensor)
-        settings->data()->nightsensor=sensors->firstafter(mintime);
-    int startsensor= settings->data()->nightsensor;
-
-/*    constexpr const auto twoweeks=15*24*60*60;
-    time_t old=nu-twoweeks; */
-
-    int newstartsensor=startsensor;
-    for(int sensorid=last;sensorid>=startsensor;--sensorid) {
-        if(SensorGlucoseData *sens=sensors->getSensorData(sensorid)) {
-            std::span<const ScanData> gdata=sens->getPolldata();
-            const sensorname_t *sensorname=sens->shortsensorname();
-            int len=gdata.size();
-            int positer=loadNightiter(sens);
-            LOGGER("%d: positer=%d\n",sensorid,positer);
-            int left=len-positer;
-            bool send=false;
-            if(left>=0) {
-                if(prioritizeRecent && left>1) {
-                    if(!uploadRecentV3(sensorid,sens,sensorname,gdata,mintime)) {
-                        settings->data()->nightsensor=newstartsensor;
-                        return false;
-                        }
-                    }
-                for(;positer<len;positer++) { //Geen overlappende data?
-                    const int persisted=loadNightiter(sens);
-                    if(persisted>positer) {
-                        positer=persisted-1;
-                        continue;
-                        }
-                    const ScanData *el= &gdata[positer];
-                    if(el->valid(positer)&&el->gettime()>mintime) {
-                        pruneRecentNightUpload(sensorid,el->gettime());
-                        if(isRecentNightUploadCovered(sensorid,el->gettime())) {
-                            advanceNightiter(sens,positer+1);
-                            continue;
-                            }
-                        constexpr const int max3entry=320;
-                        char buf[max3entry];
-                        const char *ptr=writeNightscoutV3UploadEntry(buf,sens,sensorname,el,gdata,positer);
-                        const int buflen=ptr-buf;
-                        logwriter(buf,buflen);
-                        auto res=nightuploadEntries3(buf,buflen);
-                        if(isNightUploadAccepted(res)) {
-                            advanceNightiter(sens,positer+1);
-                            send=true;
-                            }
-                        else {
-                            LOGSTRING("nightupload failure\n");
-                            if(send)
-                                settings->data()->nightsensor=sensorid;
-                            else
-                                settings->data()->nightsensor=newstartsensor;
-                            return false;
-                            }
-                        }
-                    }
-                if(send)
-                    newstartsensor=sensorid;
-                continue;
-                }
-//            if(sens->getstarttime()>old) 
-            if(sens->getmaxtime()>nu) 
-                newstartsensor=sensorid;
-
-            }
-        }
-    settings->data()->nightsensor=newstartsensor;
-    return true;
+    return cached;
     }
-static bool uploadCGM(const bool prioritizeRecent=false) {
+
+/* A Nightscout follower's readings were read from Nightscout. Upload and Follow are exclusive,
+   so in Upload mode they are only what is left over from following: posting them sends the
+   server its own readings back under this phone's device name, and a Resend posts all of them. */
+static bool isNightscoutFollowerSensor(const SensorGlucoseData *sens) {
+    constexpr std::string_view prefix{"NSF-"};
+    const std::string_view id=sens->sensid();
+    return id.size()>=prefix.size()&&id.substr(0,prefix.size())==prefix;
+    }
+
+/* One pass over every sensor within the upload window, newest sensor first. It ends early,
+   as interrupted, when a live reading is waiting: the cursors are stored per sensor as each
+   reading is accepted, so the next pass picks the history up where this one stopped. */
+static nightscout_backlog::Pass uploadCGM3(const bool prioritizeRecent=false) {
+    using namespace nightscout_backlog;
     LOGSTRING("upload\n");
     uploadSmoothingSeconds=getExchangeSmoothingSeconds();
+    uploadIntervalSeconds=getExchangeOutputIntervalSeconds();
     int last=sensors->last();
     if(last<0) {
         LOGAR("No sensors");
-        return true;
+        return Pass::done;
         }
     time_t nu=time(nullptr);
     uint32_t mintime=nu-nighttimeback;
-    if(!settings->data()->nightsensor)
-        settings->data()->nightsensor=sensors->firstafter(mintime);
-    int startsensor= settings->data()->nightsensor;
+    int startsensor=resolveNightStartSensor(last,mintime);
+
+    const Sweep swept=sweep(last,startsensor,[&](const int sensorid)->Turn {
+        SensorGlucoseData *sens=sensors->getSensorData(sensorid);
+        if(!sens || isNightscoutFollowerSensor(sens))
+            return Turn::idle;
+        std::span<const ScanData> gdata=sens->getPolldata();
+        const sensorname_t *sensorname=sens->shortsensorname();
+        const int len=gdata.size();
+        const int positer=loadNightiter(sens);
+        LOGGER("%d: positer=%d\n",sensorid,positer);
+        const int left=len-positer;
+        if(left<0)
+            return sens->getmaxtime()>nu?Turn::busy:Turn::idle;
+        if(prioritizeRecent && left>1 && !uploadRecentV3(sensorid,sens,sensorname,gdata,mintime))
+            return Turn::failed;
+        return drainEach(positer,len,
+            [&]()->int {return loadNightiter(sens);},
+            [&](const int pos)->Item { //Geen overlappende data?
+                const ScanData *el= &gdata[pos];
+                if(!(el->valid(pos)&&el->gettime()>mintime) || isThinnedOutUpload(gdata,pos))
+                    return Item::skip;
+                pruneRecentNightUpload(sensorid,el->gettime());
+                if(isRecentNightUploadCovered(sensorid,el->gettime()))
+                    return Item::covered;
+                constexpr const int max3entry=320;
+                char buf[max3entry];
+                const char *ptr=writeNightscoutV3UploadEntry(buf,sens,sensorname,el,gdata,pos);
+                const int buflen=ptr-buf;
+                logwriter(buf,buflen);
+                auto res=nightuploadEntries3(buf,buflen);
+                if(isNightUploadAccepted(res))
+                    return Item::sent;
+                LOGSTRING("nightupload failure\n");
+                return Item::refused;
+                },
+            [&](const int next) {advanceNightiter(sens,next);},
+            liveWakePending);
+        });
+    settings->data()->nightsensor=swept.nightsensor;
+    return swept.pass;
+    }
+static nightscout_backlog::Pass uploadCGM(const bool prioritizeRecent=false) {
+    using namespace nightscout_backlog;
+    LOGSTRING("upload\n");
+    uploadSmoothingSeconds=getExchangeSmoothingSeconds();
+    uploadIntervalSeconds=getExchangeOutputIntervalSeconds();
+    int last=sensors->last();
+    if(last<0) {
+        LOGAR("No sensors");
+        return Pass::done;
+        }
+    time_t nu=time(nullptr);
+    uint32_t mintime=nu-nighttimeback;
+    int startsensor=resolveNightStartSensor(last,mintime);
     constexpr const int itemsize=512;
-/*
-    constexpr const auto twoweeks=15*24*60*60;
-    time_t old=nu-twoweeks; */
-
-    int newstartsensor=startsensor;
     constexpr const int maxuploaditems=120;
-    for(int sensorid=last;sensorid>=startsensor;--sensorid) {
-        if(SensorGlucoseData *sens=sensors->getSensorData(sensorid)) {
-            std::span<const ScanData> gdata=sens->getPolldata();
-            const sensorname_t *sensorname=sens->shortsensorname();
-            const int totallen=gdata.size();
-            int positer=loadNightiter(sens);
-            LOGGER("%d: positer=%d\n",sensorid,positer);
-            int left=totallen-positer;
-            if(left>=0) {
-                bool sent=false;
-                if(prioritizeRecent && left>1) {
-                    if(!uploadRecentV1(sensorid,sens,sensorname,gdata,mintime)) {
-                        return false;
-                        }
-                    }
-                while(positer<totallen) {
-                    positer=std::max(positer,static_cast<int>(loadNightiter(sens)));
-                    if(positer>=totallen)
-                        break;
-                    const int chunklimit=positer<120?40:maxuploaditems;
-                    const int chunkend=std::min(totallen,positer+chunklimit);
-                    const int chunkitems=chunkend-positer;
+
+    const Sweep swept=sweep(last,startsensor,[&](const int sensorid)->Turn {
+        SensorGlucoseData *sens=sensors->getSensorData(sensorid);
+        if(!sens || isNightscoutFollowerSensor(sens))
+            return Turn::idle;
+        std::span<const ScanData> gdata=sens->getPolldata();
+        const sensorname_t *sensorname=sens->shortsensorname();
+        const int totallen=gdata.size();
+        const int positer=loadNightiter(sens);
+        LOGGER("%d: positer=%d\n",sensorid,positer);
+        const int left=totallen-positer;
+        if(left>=0) {
+            if(prioritizeRecent && left>1 && !uploadRecentV1(sensorid,sens,sensorname,gdata,mintime))
+                return Turn::failed;
+            const Turn turn=drainChunks(positer,totallen,
+                [&]()->int {return loadNightiter(sens);},
+                [&](const int pos)->int {return pos<120?40:maxuploaditems;},
+                [&](const int pos,const int chunkend)->Chunk {
+                    const int chunkitems=chunkend-pos;
                     const int arraysize=3+chunkitems*itemsize;
                     LOGGER("arraysize=%d\n",arraysize);
                     char  *start=new(std::nothrow)  char[arraysize];
                     if(!start) {
                         LOGGER("new char[%d] failed\n",arraysize);
-                        return false;
+                        return Chunk::refused;
                         }
                     unique_ptr<char[]> destruct(start);
                     char *ptr=start;
                     *ptr++='[';
-                    for(int iter=positer;iter<chunkend;iter++) { //Geen overlappende data?
+                    for(int iter=pos;iter<chunkend;iter++) { //Geen overlappende data?
                         const ScanData &el= gdata[iter];
-                        if(el.valid(iter)&&el.gettime()>mintime) {
+                        if(el.valid(iter)&&el.gettime()>mintime&&!isThinnedOutUpload(gdata,iter)) {
                             pruneRecentNightUpload(sensorid,el.gettime());
                             if(isRecentNightUploadCovered(sensorid,el.gettime())) {
                                 continue;
                                 }
-                            ptr+=mkuploaditem(sens,ptr,sensorname,el,gdata,iter,false,true);
+                            ptr+=mkuploaditem(sens,ptr,sensorname,el,gdata,iter,true);
                             }
                         }
                     LOGGER("%d new positer=%d\n",sensorid,chunkend);
@@ -907,50 +1145,47 @@ static bool uploadCGM(const bool prioritizeRecent=false) {
                         LOGGERN(start,datalen);
                         const int res = nightuploadEntries(start,datalen);
                         if(isNightUploadSuccess(res)) {
-                            advanceNightiter(sens,chunkend);
-                            positer=chunkend;
                             LOGGER("%d nightupload Success\n",sensorid);
                             LOGGER("%d saved nightiter=%d\n", sensorid,chunkend);
-                            newstartsensor=sensorid;
-                            sent=true;
-                            continue;
+                            return Chunk::sent;
                             }
-                        if(res==HTTP_CONFLICT && uploadV1ChunkIndividually(sensorid,sens,sensorname,gdata,positer,chunkend,mintime)) {
-                            advanceNightiter(sens,chunkend);
-                            positer=chunkend;
-                            LOGGER("%d nightupload conflict resolved individually\n",sensorid);
-                            LOGGER("%d saved nightiter=%d\n", sensorid,chunkend);
-                            newstartsensor=sensorid;
-                            sent=true;
-                            continue;
+                        if(res==HTTP_CONFLICT) {
+                            LOGGER("%d nightupload conflict, sending individually\n",sensorid);
+                            return Chunk::conflict;
                             }
-                        else {
-                            LOGGER("nightupload failure code=%d\n",res);
-                            LOGSTRING("nightupload failure\n");
-                            return false;
-                            }
+                        LOGGER("nightupload failure code=%d\n",res);
+                        LOGSTRING("nightupload failure\n");
+                        return Chunk::refused;
                         }
-                    else  {
-                        LOGGER("ADDED nothing %d new positer=%d\n",sensorid,chunkend);
-                        advanceNightiter(sens,chunkend);
-                        positer=chunkend;
-                        }
-                    }
-                if(sent)
-                    continue;
-                }
-            if(sens->getmaxtime()>nu) 
-                newstartsensor=sensorid;
+                    LOGGER("ADDED nothing %d new positer=%d\n",sensorid,chunkend);
+                    return Chunk::nothing;
+                    },
+                [&](const int pos,const int chunkend)->Turn {
+                    return uploadV1ChunkIndividually(sensorid,sens,sensorname,gdata,pos,chunkend,mintime);
+                    },
+                [&](const int next) {advanceNightiter(sens,next);},
+                liveWakePending);
+            if(turn!=Turn::idle)
+                return turn;
             }
-        }
-    settings->data()->nightsensor=newstartsensor;
-    return true;
+        return sens->getmaxtime()>nu?Turn::busy:Turn::idle;
+        });
+    settings->data()->nightsensor=swept.nightsensor;
+    return swept.pass;
     }
 
 #include "datbackup.hpp"
 Backup::condvar_t  uploadercondition;
 static std::atomic<bool> uploaderrunning{false};
 static std::atomic<bool> uploaderthreadstarted{false};
+
+/* Looked at, not taken: the wake stays set for the loop in uploaderthread() to act on. Only a
+   live reading and the end of the thread cut a pass short. A Resend or a journal entry does
+   not: they ask for more work, not for the work in progress to stop. */
+static bool liveWakePending() {
+    std::lock_guard<std::mutex> lck(uploadercondition.backupmutex);
+    return (uploadercondition.dobackup&(Backup::wakestream|Backup::wakeend))!=0;
+    }
 
 extern bool networkpresent;
 
@@ -975,8 +1210,20 @@ static bool uploadJournalTreatmentsViaJava(bool useV3) {
         }
     return res==JNI_TRUE;
     }
+/* What a failed pass wants tried again, how long the treatments branch waits before it does,
+   and when that wait is up. The wait needs its own clock: waitmin only applies when this
+   thread actually sleeps, and with a sensor streaming it is woken every minute, so a backoff
+   expressed as a sleep would throttle nothing at all. Only the uploader thread touches these. */
+static uintptr_t retrypending=0;
+static int treatmentbackoffmin=0;
+static std::chrono::steady_clock::time_point treatmentnextattempt{};
+
 static void uploaderthread() {
     int waitmin=0;
+    bool glucosefailed=false;
+    retrypending=0;
+    treatmentbackoffmin=0;
+    treatmentnextattempt=std::chrono::steady_clock::time_point{};
     uploaderrunning=true;
     lastNightUploadWaitMinutes = waitmin;
     const char view[]{"UPLOADER"};
@@ -993,11 +1240,16 @@ static void uploaderthread() {
                 std::unique_lock<std::mutex> lck(uploadercondition.backupmutex);
             LOGGER("UPLOADER before lock waitmin=%d\n",waitmin);
              auto now = std::chrono::system_clock::now();
+            /* The mask is asked about again here, holding the lock. It was read without it
+               above, so a wake landing in between set its bit, called notify_one with nobody
+               waiting yet, and was then slept through for as long as the wait lasts. That is
+               a request to send now, answered hours later or not at all. */
             #ifndef NOLOG
             auto status=
             #endif
-                        uploadercondition.backupcond.wait_until(lck, now + std::chrono::minutes(waitmin));
-            LOGGER("UPLOADER after lock %stimeout\n",(status==std::cv_status::no_timeout)?"no-":"");
+                        uploadercondition.backupcond.wait_until(lck, now + std::chrono::minutes(waitmin),
+                                [](){ return uploadercondition.dobackup!=0; });
+            LOGGER("UPLOADER after lock %stimeout\n",status?"no-":"");
             }
         if(uploadercondition.dobackup&Backup::wakeend) {
             uploadercondition.dobackup=0;
@@ -1006,13 +1258,40 @@ static void uploaderthread() {
             LOGSTRING("end uploaderthread\n");
             return;
             }
-        const auto current=uploadercondition.dobackup;
-        uploadercondition.dobackup=0;
+        /* What was asked for, plus what the last pass could not deliver. Clearing dobackup
+           used to be the whole of a failed attempt: the branch set waitmin and continued,
+           and the pass that woke a quarter of an hour later found the mask empty and did
+           nothing at all. The reading stream hides that for glucose by raising wakestream
+           every minute; treatments have no such heartbeat, so a backlog sat there until
+           something unrelated came along.
+
+           Read and cleared under the same lock the raising side takes: a wake landing
+           between the read and the clear would otherwise be wiped out by the clear, and
+           since its branch never ran, nothing would carry it forward either. */
+        uintptr_t current;
+            {
+            std::lock_guard<std::mutex> lck(uploadercondition.backupmutex);
+            current=(uploadercondition.dobackup|retrypending);
+            uploadercondition.dobackup=0;
+            }
+        retrypending=0;
+        if(uploaderReset.take()) {
+            reset();
+            current|=Backup::wakeall;
+            treatmentbackoffmin=0;
+            treatmentnextattempt=std::chrono::steady_clock::time_point{};
+            }
         bool useV3=settings->data()->nightscoutV3;
+        glucosefailed=false;
         const bool prioritizeRecent=(current&Backup::wakestream);
-        if(current&(Backup::wakestream|Backup::wakeall)) {
-            bool uploaded = useV3?uploadCGM3(prioritizeRecent):uploadCGM(prioritizeRecent);
-            if(!uploaded && !useV3 && lastNightUploadCode==404) {
+        /* What asks for glucose, and what asks for treatments (a Resend asks for both). */
+        constexpr uintptr_t glucosewakes=Backup::wakestream|Backup::wakeall;
+        constexpr uintptr_t treatmentwakes=Backup::wakenums|Backup::wakeall|Backup::waketreatments;
+        using nightscout_backlog::Pass;
+        Pass pass=Pass::done;
+        if(current&glucosewakes) {
+            pass = useV3?uploadCGM3(prioritizeRecent):uploadCGM(prioritizeRecent);
+            if(pass==Pass::failed && !useV3 && lastNightUploadCode==404) {
                 LOGSTRING("Nightscout v1 endpoint returned 404, retrying with v3\n");
                 settings->data()->nightscoutV3 = true;
                 settings->updated();
@@ -1020,15 +1299,32 @@ static void uploaderthread() {
                 makeuploadsecret(env);
                 makeuploadurls(env);
                 useV3 = true;
-                uploaded = uploadCGM3(prioritizeRecent);
+                pass = uploadCGM3(prioritizeRecent);
             }
-            if(!uploaded) {
-                waitmin=lastNightUploadConfigError?0:15;
-                lastNightUploadWaitMinutes = waitmin;
-                continue;
-                }
+            /* A pass that gave way for a live reading is not a failure: no back-off and no
+               waiting, the wake that stopped it is still set and starts the next pass at once,
+               which sends that reading first and then continues the history. */
+            glucosefailed=(pass==Pass::failed);
             }
-        if(current&(Backup::wakenums|Backup::wakeall)) {
+        const bool gavewayforlive=(pass==Pass::interrupted);
+        /* Treatments go out one request after another until none is left. After a pass that gave
+           way they wait, with the device status, until the pass that sends the live reading is
+           over: a new server with a journal to catch up on would otherwise still show the old
+           glucose for as many requests as there are treatments. The wakes that asked for them
+           are carried to that pass. */
+        const bool aside=nightscout_backlog::mayUploadAside(pass);
+        retrypending|=nightscout_backlog::carriedAfter(pass,current,glucosewakes,treatmentwakes);
+        const auto nowsteady=std::chrono::steady_clock::now();
+        const bool treatmentsdue=(nowsteady>=treatmentnextattempt);
+        /* Treatments are attempted even when the glucose upload has just failed. They are
+           separate endpoints failing for separate reasons, and returning here meant one bad
+           reading upload also swallowed the wake a journal entry had raised. */
+        if(aside&&(current&treatmentwakes)&&!treatmentsdue) {
+            /* Still holding off after a refusal. Keep the reason so it is asked again once
+               the hold is up, rather than losing it to this pass. */
+            retrypending|=Backup::waketreatments;
+            }
+        else if(aside&&(current&treatmentwakes)) {
             bool treatmentsOk = uploadJournalTreatmentsViaJava(useV3);
             if(!treatmentsOk && !useV3 && lastNightUploadCode==404) {
                 LOGSTRING("Nightscout v1 treatments endpoint returned 404, retrying with v3\n");
@@ -1041,16 +1337,39 @@ static void uploaderthread() {
                 treatmentsOk = uploadJournalTreatmentsViaJava(true);
             }
             if(!treatmentsOk) {
-                waitmin=lastNightUploadConfigError?0:15;
-                lastNightUploadWaitMinutes = waitmin;
-                continue;
+                /* Ask again without waiting for anything else to happen, and more slowly
+                   each time: an entry the server will never accept must not be retried
+                   every quarter of an hour for the rest of the day. */
+                retrypending|=Backup::waketreatments;
+                treatmentbackoffmin=treatmentbackoffmin?(treatmentbackoffmin<120?treatmentbackoffmin*2:240):15;
+                treatmentnextattempt=nowsteady+std::chrono::minutes(treatmentbackoffmin);
+                }
+            else {
+                treatmentbackoffmin=0;
+                treatmentnextattempt=std::chrono::steady_clock::time_point{};
                 }
             }
-        //Best effort: Java posts this on a bounded, dedicated executor. Its endpoint status never
-        //overwrites the primary glucose uploader status or blocks this serialized upload loop.
-        uploadDeviceStatus();
-        uploadIobDeviceStatus();
-        waitmin=5*60;
+        /* Device status is not the treatments endpoint and does not fail with it. Skipping it
+           while a treatment is being refused would stop reporting IOB for as long as that
+           lasts, which can be indefinitely. A failed reading upload still skips it, as it
+           always has: that one shares its endpoint and its answer. */
+        if(!glucosefailed&&aside) {
+            //Best effort: Java posts this on a bounded, dedicated executor. Its endpoint status never
+            //overwrites the primary glucose uploader status or blocks this serialized upload loop.
+            uploadDeviceStatus();
+            uploadIobDeviceStatus();
+            uploadSensorStarts(useV3);
+            }
+        if(glucosefailed)
+            waitmin=lastNightUploadConfigError?1:15;
+        else if(gavewayforlive)
+            waitmin=0;
+        else if(retrypending&Backup::waketreatments)
+            /* Never zero while something is carried forward: a wait of nothing with work
+               pending is a loop that never sleeps. */
+            waitmin=treatmentbackoffmin?treatmentbackoffmin:15;
+        else
+            waitmin=5*60;
         lastNightUploadWaitMinutes = waitmin;
         }
     }
@@ -1069,6 +1388,24 @@ void wakeuploader() {
         lastNightUploadWaitMinutes = 0;
         uploadercondition.wakebackup(Backup::wakeall);
         LOGSTRING("Nightscout wake source=full mask=all\n");
+    }
+    }
+
+/* A journal entry was written, changed or deleted. Its own reason, so treatments no longer
+   depend on a number path raising wakenums for reasons of its own. */
+void waketreatmentsuploader() {
+    bool ready=uploaderrunning.load();
+    if(!ready && settings->data()->nightuploadon) {
+        auto env=getenv();
+        if(env && inituploader(env)) {
+            lastNightUploadConfigError = false;
+            ready=true;
+            }
+    }
+    if(ready) {
+        lastNightUploadWaitMinutes = 0;
+        uploadercondition.wakebackup(Backup::waketreatments);
+        LOGSTRING("Nightscout wake source=journal mask=treatments\n");
     }
     }
 
@@ -1100,6 +1437,9 @@ void wakestreamuploader() {
 extern "C" JNIEXPORT void JNICALL fromjava(wakeuploader) (JNIEnv *env, jclass clazz) {
     wakeuploader();
     } 
+extern "C" JNIEXPORT void JNICALL fromjava(waketreatments) (JNIEnv *env, jclass clazz) {
+    waketreatmentsuploader();
+    } 
 extern "C" JNIEXPORT jboolean JNICALL fromjava(wakeNightscoutForLiveReading)
     (JNIEnv *env,jclass clazz,jstring jsource,jlong timestampMillis) {
     const char *source=jsource?env->GetStringUTFChars(jsource,nullptr):nullptr;
@@ -1109,7 +1449,7 @@ extern "C" JNIEXPORT jboolean JNICALL fromjava(wakeNightscoutForLiveReading)
     return ready?JNI_TRUE:JNI_FALSE;
     }
 extern "C" JNIEXPORT void JNICALL fromjava(resetuploader) (JNIEnv *env, jclass clazz) {
-    reset();
+    uploaderReset.request();
     wakeuploader();
     } 
 

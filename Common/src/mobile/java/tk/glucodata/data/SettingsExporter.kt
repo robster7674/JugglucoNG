@@ -11,6 +11,11 @@ import org.json.JSONObject
 import tk.glucodata.BuildConfig
 import tk.glucodata.Natives
 import tk.glucodata.data.journal.JournalEntryEntity
+import tk.glucodata.data.journal.CloneJournalTombstoneEntity
+import tk.glucodata.data.journal.CloneJournalIdentity
+import tk.glucodata.data.food.FoodDetailsBackup
+import tk.glucodata.data.food.FoodLibrary
+import tk.glucodata.data.food.FoodLibraryDatabase
 import tk.glucodata.data.journal.JournalFoodEntity
 import tk.glucodata.data.journal.JournalInsulinPresetEntity
 import java.io.File
@@ -20,8 +25,21 @@ import java.util.Locale
 
 object SettingsExporter {
     private const val TAG = "SettingsExporter"
-    private const val SCHEMA = "tk.glucodata.settings-export"
-    private const val SCHEMA_VERSION = 3
+
+    /**
+     * Preference files too sensitive to export: vendor credentials, and restricted mode (a
+     * restored backup must not lift a child's restrictions, and its PIN hash is not something
+     * to hand around in a file). They never enter an export (values or raw XML) and are
+     * therefore never restored by an import either.
+     */
+    internal val SECRET_PREFERENCE_FILES = setOf(
+        "lumiflex_cloud", "ican_cloud", "dexcom_share", tk.glucodata.RestrictedMode.PREFS_NAME,
+    )
+
+    internal fun isSecretPreferenceFile(name: String): Boolean =
+        name in SECRET_PREFERENCE_FILES
+    internal const val SCHEMA = "tk.glucodata.settings-export"
+    private const val SCHEMA_VERSION = 4
 
     private val nativeSettingsFiles = listOf(
         "settings.dat",
@@ -36,6 +54,15 @@ object SettingsExporter {
         val journalEntries: Int = 0,
         val journalInsulinPresets: Int = 0,
         val journalFoods: Int = 0
+    )
+
+    internal data class ValidationSummary(
+        val sharedPreferenceFiles: Int,
+        val preferenceValues: Int,
+        val nativeFiles: Int,
+        val journalEntries: Int,
+        val journalInsulinPresets: Int,
+        val journalFoods: Int
     )
 
     private data class JournalImportSummary(
@@ -102,9 +129,75 @@ object SettingsExporter {
         }
     }
 
+    internal fun validatePayload(
+        payload: JSONObject,
+        requireJournalData: Boolean = true
+    ): ValidationSummary {
+        require(payload.optString("schema") == SCHEMA) { "Unsupported settings export" }
+        val schemaVersion = payload.optInt("schemaVersion", 0)
+        require(schemaVersion in 1..SCHEMA_VERSION) {
+            "Unsupported settings export version: $schemaVersion"
+        }
+
+        val exportedPreferences = payload.optJSONObject("sharedPreferences")
+            ?: error("Settings preferences are missing")
+        var preferenceValueCount = 0
+        exportedPreferences.keySet().forEach { name ->
+            val entry = exportedPreferences.optJSONObject(name)
+                ?: error("Invalid shared preferences file: $name")
+            val values = entry.optJSONObject("values")
+                ?: error("Preference values are missing: $name")
+            values.keySet().forEach { key ->
+                validatePreferenceEntry(key, values.optJSONObject(key))
+                preferenceValueCount++
+            }
+        }
+
+        var nativeFileCount = 0
+        val exportedFiles = payload.optJSONObject("nativeSettingsFiles")
+            ?: error("Native settings files are missing")
+        exportedFiles.keySet().forEach { name ->
+            require(name in nativeSettingsFiles) { "Unsupported native settings file: $name" }
+            val entry = exportedFiles.optJSONObject(name)
+                ?: error("Invalid native settings file: $name")
+            val encoded = entry.optString("base64").takeIf { it.isNotBlank() }
+                ?: error("Native settings data is missing: $name")
+            java.util.Base64.getMimeDecoder().decode(encoded)
+            nativeFileCount++
+        }
+
+        val journalData = payload.optJSONObject("journalData")
+        if (requireJournalData && schemaVersion >= 2) {
+            require(journalData != null) { "Settings journal data is missing" }
+        }
+        val journalEntries = journalData?.optJSONArray("entries")
+        val insulinPresets = journalData?.optJSONArray("insulinPresets")
+        val foods = journalData?.optJSONArray("foods")
+        if (journalData != null) {
+            require(journalEntries != null) { "Settings journal entries are missing" }
+            require(insulinPresets != null) { "Settings insulin presets are missing" }
+            if (schemaVersion >= 3) require(foods != null) { "Settings food presets are missing" }
+        }
+        val parsedEntries = journalEntries.toJournalEntries()
+        val parsedInsulins = insulinPresets.toInsulinPresets()
+        val parsedFoods = foods.toFoods()
+        requireFullyParsed("settings journal entries", journalEntries, parsedEntries.size)
+        requireFullyParsed("settings insulin presets", insulinPresets, parsedInsulins.size)
+        requireFullyParsed("settings food presets", foods, parsedFoods.size)
+
+        return ValidationSummary(
+            sharedPreferenceFiles = exportedPreferences.length(),
+            preferenceValues = preferenceValueCount,
+            nativeFiles = nativeFileCount,
+            journalEntries = parsedEntries.size,
+            journalInsulinPresets = parsedInsulins.size,
+            journalFoods = parsedFoods.size
+        )
+    }
+
     private suspend fun importPayloadUnchecked(
         context: Context,
-        payload: JSONObject
+        payload: JSONObject,
     ): ImportSummary {
         require(payload.optString("schema") == SCHEMA) { "Unsupported settings export" }
         val schemaVersion = payload.optInt("schemaVersion", 0)
@@ -114,7 +207,7 @@ object SettingsExporter {
 
         val preferencesSummary = importSharedPreferences(
             context,
-            payload.optJSONObject("sharedPreferences") ?: JSONObject()
+            payload.optJSONObject("sharedPreferences") ?: JSONObject(),
         )
         val nativeFileCount = importNativeSettingsFiles(
             context,
@@ -167,7 +260,10 @@ object SettingsExporter {
         val result = JSONObject()
         val prefsDir = File(context.applicationInfo.dataDir, "shared_prefs")
         val prefFiles = prefsDir
-            .listFiles { file -> file.isFile && file.extension == "xml" }
+            .listFiles { file ->
+                file.isFile && file.extension == "xml" &&
+                    !isSecretPreferenceFile(file.name.removeSuffix(".xml"))
+            }
             ?.sortedBy { it.name }
             .orEmpty()
 
@@ -193,30 +289,46 @@ object SettingsExporter {
         return result
     }
 
-    private fun importSharedPreferences(
+    internal fun importSharedPreferences(
         context: Context,
-        exportedPreferences: JSONObject
+        exportedPreferences: JSONObject,
     ): Pair<Int, Int> {
-        val importedNames = exportedPreferences.keySet()
+        val aidexName = "AiDexNativePrefs"
+        fun historyKey(key: String) = key.startsWith("algorithmAppliedMode_") ||
+            key.startsWith("algorithmEverAdaptive_") || key.startsWith("algorithmSourceBootstrapped_")
+        // Settings change requests, not the provenance of retained glucose.
+        fun importEditor(name: String): android.content.SharedPreferences.Editor {
+            val prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE)
+            val editor = prefs.edit()
+            if (name == aidexName) {
+                // Leave ownership keys untouched, including changes committed
+                // by a writer during import; don't restore an earlier snapshot.
+                prefs.all.keys.filterNot(::historyKey).forEach(editor::remove)
+            } else editor.clear()
+            return editor
+        }
+        val importedNames = exportedPreferences.keySet().filterNot(::isSecretPreferenceFile)
         discoverSharedPreferenceNames(context)
             .filterNot { it in importedNames }
             .forEach { name ->
-                context.getSharedPreferences(name, Context.MODE_PRIVATE)
-                    .edit()
-                    .clear()
-                    .commit()
+                importEditor(name).commit()
             }
 
         var importedValueCount = 0
         importedNames.sorted().forEach { name ->
             val entry = exportedPreferences.optJSONObject(name) ?: return@forEach
             val values = entry.optJSONObject("values") ?: JSONObject()
-            val editor = context.getSharedPreferences(name, Context.MODE_PRIVATE)
-                .edit()
-                .clear()
+            val editor = importEditor(name)
 
-            values.keySet().sorted().forEach { key ->
+            values.keySet().sorted().forEach valueLoop@ { key ->
+                if (name == aidexName && historyKey(key)) return@valueLoop
                 putPreferenceValue(editor, key, values.getJSONObject(key))
+                if (name == aidexName && key.startsWith("algorithmMode_")) {
+                    // An imported request cannot claim that local history has
+                    // already been rewritten, even when the backup lacks a mode.
+                    val appliedKey = key.replaceFirst("algorithmMode_", "algorithmAppliedMode_")
+                    if (!context.getSharedPreferences(name, Context.MODE_PRIVATE).contains(appliedKey)) editor.putInt(appliedKey, 0)
+                }
                 importedValueCount++
             }
 
@@ -253,6 +365,31 @@ object SettingsExporter {
             }
             "null" -> editor.remove(key)
             else -> throw IllegalArgumentException("Unsupported preference type for $key")
+        }
+    }
+
+    private fun validatePreferenceEntry(key: String, entry: JSONObject?) {
+        require(entry != null) { "Invalid preference value: $key" }
+        when (entry.optString("type")) {
+            "boolean" -> entry.getBoolean("value")
+            "float" -> entry.getDouble("value")
+            "int" -> entry.getInt("value")
+            "long" -> entry.getLong("value")
+            "string" -> if (!entry.isNull("value")) entry.getString("value")
+            "string_set" -> {
+                val values = entry.getJSONArray("value")
+                for (index in 0 until values.length()) values.getString(index)
+            }
+            "null" -> Unit
+            else -> throw IllegalArgumentException("Unsupported preference type for $key")
+        }
+    }
+
+    private fun requireFullyParsed(label: String, source: JSONArray?, parsedCount: Int) {
+        if (source != null) {
+            require(parsedCount == source.length()) {
+                "$label contains ${source.length() - parsedCount} invalid record(s)"
+            }
         }
     }
 
@@ -331,6 +468,7 @@ object SettingsExporter {
 
     private suspend fun buildJournalData(context: Context): JSONObject {
         val journalDao = HistoryDatabase.getInstance(context).journalDao()
+        val (foods, foodDetails) = FoodLibrary(journalDao, FoodLibraryDatabase.getInstance(context).foodDetailsDao()).snapshot()
         return JSONObject()
             .put(
                 "entries",
@@ -347,7 +485,26 @@ object SettingsExporter {
             .put(
                 "foods",
                 JSONArray().also { array ->
-                    journalDao.getFoods().forEach { array.put(it.toJson()) }
+                    foods.forEach { array.put(it.toJson()) }
+                }
+            )
+            // What the food library knows beyond those rows. An older build skips the key and
+            // reads every food as the plain preset it used to be.
+            .put(
+                FoodDetailsBackup.KEY,
+                FoodDetailsBackup.toJson(foodDetails)
+            )
+            .put(
+                "cloneTombstones",
+                JSONArray().also { array ->
+                    journalDao.getCloneJournalTombstones().forEach { tombstone ->
+                        array.put(
+                            JSONObject()
+                                .put("entryId", tombstone.entryId)
+                                .putNullable("recoveryId", tombstone.recoveryId)
+                                .put("deletedAt", tombstone.deletedAt)
+                        )
+                    }
                 }
             )
     }
@@ -358,21 +515,25 @@ object SettingsExporter {
         val insulinPresets = journalData.optJSONArray("insulinPresets").toInsulinPresets()
         val hasFoods = journalData.has("foods")
         val foods = journalData.optJSONArray("foods").toFoods()
+        val cloneTombstones = journalData.optJSONArray("cloneTombstones").toCloneTombstones()
         val journalDao = HistoryDatabase.getInstance(context).journalDao()
 
         journalDao.deleteAllEntries()
         journalDao.deleteAllInsulinPresets()
+        journalDao.deleteAllCloneJournalTombstones()
         if (hasFoods) {
-            journalDao.deleteAllFoods()
-            if (foods.isNotEmpty()) {
-                journalDao.insertFoods(foods)
-            }
+            FoodLibrary(journalDao, FoodLibraryDatabase.getInstance(context).foodDetailsDao()).restore(
+                foods, FoodDetailsBackup.fromJson(journalData.optJSONArray(FoodDetailsBackup.KEY)), replaceAll = true
+            )
         }
         if (insulinPresets.isNotEmpty()) {
             journalDao.insertInsulinPresets(insulinPresets)
         }
         if (entries.isNotEmpty()) {
             journalDao.upsertEntries(entries)
+        }
+        if (cloneTombstones.isNotEmpty()) {
+            journalDao.upsertCloneJournalTombstones(cloneTombstones)
         }
         return JournalImportSummary(
             entries = entries.size,
@@ -398,9 +559,17 @@ object SettingsExporter {
             .putNullable("proteinGrams", proteinGrams)
             .putNullable("fatGrams", fatGrams)
             .put("source", source)
+            .putNullable("originSource", originSource)
             .putNullable("sourceRecordId", sourceRecordId)
+            .putNullable("recoveryId", recoveryId)
             .put("createdAt", createdAt)
             .put("updatedAt", updatedAt)
+            .putNullable("insulinCurveJsonSnapshot", insulinCurveJsonSnapshot)
+            .putNullable("insulinCurveProfileId", insulinCurveProfileId)
+            .putNullable("insulinCurveModelVersion", insulinCurveModelVersion)
+            .putNullable("insulinCurveEvidence", insulinCurveEvidence)
+            .putNullable("insulinBodyWeightKg", insulinBodyWeightKg)
+            .put("insulinCurveWasApproximated", insulinCurveWasApproximated)
     }
 
     private fun JournalInsulinPresetEntity.toJson(): JSONObject {
@@ -414,7 +583,11 @@ object SettingsExporter {
             .put("isBuiltIn", isBuiltIn)
             .put("isArchived", isArchived)
             .put("countsTowardIob", countsTowardIob)
+            .put("useForCalculation", useForCalculation)
             .put("sortOrder", sortOrder)
+            .putNullable("curveProfileId", curveProfileId)
+            .put("curveModelVersion", curveModelVersion)
+            .put("curveEvidence", curveEvidence)
     }
 
     private fun JournalFoodEntity.toJson(): JSONObject {
@@ -455,11 +628,46 @@ object SettingsExporter {
                         proteinGrams = item.optNullableFloat("proteinGrams"),
                         fatGrams = item.optNullableFloat("fatGrams"),
                         source = item.optString("source", "import"),
+                        originSource = item.optNullableString("originSource"),
                         sourceRecordId = item.optNullableString("sourceRecordId"),
+                        recoveryId = CloneJournalIdentity.normalizeRecoveryId(
+                            item.optNullableString("recoveryId")
+                        ) ?: CloneJournalIdentity.newRecoveryId(),
                         createdAt = item.optLong("createdAt", item.getLong("timestamp")),
-                        updatedAt = item.optLong("updatedAt", item.getLong("timestamp"))
+                        updatedAt = item.optLong("updatedAt", item.getLong("timestamp")),
+                        insulinCurveJsonSnapshot = item.optNullableString("insulinCurveJsonSnapshot"),
+                        insulinCurveProfileId = item.optNullableString("insulinCurveProfileId"),
+                        insulinCurveModelVersion = item.optNullableInt("insulinCurveModelVersion"),
+                        insulinCurveEvidence = item.optNullableString("insulinCurveEvidence"),
+                        insulinBodyWeightKg = item.optNullableFloat("insulinBodyWeightKg"),
+                        insulinCurveWasApproximated = item.optBoolean(
+                            "insulinCurveWasApproximated",
+                            false
+                        )
                     )
                 )
+            }
+        }
+    }
+
+    private fun JSONArray?.toCloneTombstones(): List<CloneJournalTombstoneEntity> {
+        if (this == null) return emptyList()
+        return buildList {
+            for (index in 0 until length()) {
+                val item = optJSONObject(index) ?: continue
+                val entryId = item.optLong("entryId", 0L)
+                val deletedAt = item.optLong("deletedAt", 0L)
+                if (entryId > 0L && deletedAt > 0L) {
+                    add(
+                        CloneJournalTombstoneEntity(
+                            entryId = entryId,
+                            deletedAt = deletedAt,
+                            recoveryId = CloneJournalIdentity.normalizeRecoveryId(
+                                item.optNullableString("recoveryId")
+                            ),
+                        )
+                    )
+                }
             }
         }
     }
@@ -505,7 +713,15 @@ object SettingsExporter {
                         isBuiltIn = item.optBoolean("isBuiltIn", false),
                         isArchived = item.optBoolean("isArchived", false),
                         countsTowardIob = item.optBoolean("countsTowardIob", true),
-                        sortOrder = item.optInt("sortOrder", index)
+                        sortOrder = item.optInt("sortOrder", index),
+                        useForCalculation = item.optBoolean(
+                            "useForCalculation",
+                            !(item.optBoolean("isBuiltIn", false) &&
+                                item.optInt("sortOrder", index) in setOf(1, 10))
+                        ),
+                        curveProfileId = item.optNullableString("curveProfileId"),
+                        curveModelVersion = item.optInt("curveModelVersion", 0),
+                        curveEvidence = item.optString("curveEvidence", "unverified")
                     )
                 )
             }
@@ -539,7 +755,7 @@ object SettingsExporter {
     private fun readPayload(context: Context, uri: Uri): JSONObject {
         val inputStream = context.contentResolver.openInputStream(uri)
             ?: error("Could not open import source")
-        val text = inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+        val text = ExportPackageCodec.readUtf8(inputStream)
         return JSONObject(text)
     }
 
@@ -548,6 +764,8 @@ object SettingsExporter {
         return prefsDir
             .listFiles { file -> file.isFile && file.extension == "xml" }
             ?.mapTo(mutableSetOf()) { it.name.removeSuffix(".xml") }
+            ?.filterNot(::isSecretPreferenceFile)
+            ?.toMutableSet()
             .orEmpty()
     }
 

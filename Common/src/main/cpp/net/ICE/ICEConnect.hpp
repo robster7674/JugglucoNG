@@ -20,9 +20,10 @@
 /*                                                                                   */
 /*      Fri Nov 21 11:08:14 CET 2025                                                 */
 #pragma once
-#define RESETAGENT 1
-
 #include <condition_variable>
+#include <thread>
+#include <memory>
+#include <utility>
 #include "datbackup.hpp"
 #include "logs.hpp"
 #include <sys/socket.h>
@@ -33,13 +34,16 @@
 #include "myfdsan.h"
 #include "net/Connect.hpp"
 #include "ICE_data.hpp"
+#include "ICEConfig.hpp"
+#include "RendezvousFailover.hpp"
+#include "TurnRelayPool.hpp"
+#include "TurnStreamRelay.hpp"
+#include "LocalICESignal.hpp"
+#include "RecoveryWakeLease.hpp"
 #define LOGGERICE(...) LOGGER("ICE: " __VA_ARGS__)
 #define LOGARICE(...) LOGAR("ICE: " __VA_ARGS__)
 extern bool initAgent(juice_agent *agent,int allindex);
 extern juice_agent *createAgent(int allindex);
-#ifdef RESETAGENT
-extern   "C"     void resetAgent(juice_agent_t *agent);
-#endif
 
 inline constexpr const juice_log_level_t juice_log_level=
 #ifdef NOLOG
@@ -52,10 +56,11 @@ JUICE_LOG_LEVEL_VERBOSE;
 extern int hostselect(std::string_view name);
 class ICEConnect: public Connect {
     public:
-time_t connectTime=0;
-juice_state_t state{};
-Phase_t phase=Start;
-bool wakeReceiver=false;
+std::atomic<time_t> connectTime{0};
+std::atomic<juice_state_t> state{JUICE_STATE_DISCONNECTED};
+std::atomic<Phase_t> phase{Start};
+std::atomic_bool wakeReceiver{false};
+std::atomic_bool receiverThreadRunning{false};
 std::mutex receiveThreadMutex;
 std::condition_variable receiveThreadCon; 
 std::atomic_flag startSending{};
@@ -65,32 +70,79 @@ bool other_started;
 void resetStart() {
  start_ack=false;
  other_started=false;
- #ifndef NOLOG
  bool old=startSending.test_and_set();
- #endif
  startDone.test_and_set();
  LOGGER("resetStart flag was %d now %d\n",old,startSending.test());
  };
 bool side;
-bool endConnect=false;
-bool isConnected=false;
-ICE_data   icedata[2]{{allindex,side},{allindex,!side}};
+std::atomic_bool endConnect{false};
+std::atomic_bool isConnected{false};
+std::mutex rendezvousMutex;
+std::shared_ptr<std::atomic_bool> rendezvousCancellation{
+        std::make_shared<std::atomic_bool>(false)};
+std::mutex generationWatchMutex;
+std::shared_ptr<std::atomic_bool> generationWatchCancellation{
+        std::make_shared<std::atomic_bool>(false)};
+std::mutex rendezvousGenerationMutex;
+std::string rendezvousGeneration;
+std::mutex acceptedLocalPeerGenerationMutex;
+std::string acceptedLocalPeerGeneration;
+std::atomic<int> generationWatchCapability{0};
+std::atomic_bool remoteDescriptionSet{false};
+std::atomic_bool remoteDescriptionWasLocal{false};
+std::mutex localSignalMutex;
+std::shared_ptr<LocalICESignalSession> localSignal;
+// The rendezvous /address reader may outlive initAgent(): after the START
+// handshake the server can still hold its poll. It feeds candidates into the
+// agent, so it must be joined before that agent is destroyed.
+std::mutex candidateReaderMutex;
+std::jthread candidateReader;
+std::atomic_bool candidateReaderFinished{true};
+ICE_data   icedata[2]{{this,allindex,side},{this,allindex,!side}};
 std::atomic<juice_agent*> agent;
+std::atomic<uint64_t> agentGeneration{0};
+std::atomic<int> selectedCloneTransport{clone_transport_unknown};
 char sdp[JUICE_MAX_SDP_STRING_LEN];
 int sdplen;
-int hostindex;
-
-ICEConnect(int allindex,const passhost_t &host):Connect(allindex),side(host.side),hostindex(hostselect(host.getICEname())) {
-        agent.store(nullptr);
+// Primary rendezvous server; it also carries the peer generation watch.
+std::string rendezvousHost;
+uint16_t rendezvousPort;
+bool verifyRendezvousCertificate;
+// Every server this connection may use, primary first. Rewritten only by
+// reloadNetworkConfig() in newConnection(), while no attempt runs.
+std::vector<RendezvousEndpoint> rendezvousEndpoints;
+std::mutex activeRendezvousMutex;
+RendezvousEndpoint activeRendezvous;
+std::atomic<size_t> activeRendezvousIndex{0};
+// Survive agent replacement: a struggling primary keeps the other servers in
+// play until a negotiation connects through the primary again.
+std::atomic_bool rendezvousEscalated{false};
+std::atomic_bool rendezvousExchangedUnconnected{false};
+TurnRelayRotation turnRelayRotation;
+std::vector<std::unique_ptr<TurnStreamRelay>> turnStreams;
+void stopTurnStreams() {
+        for(auto &stream:turnStreams) stream->cancel();
+        turnStreams.clear();
         }
+bool useLocalDiscovery;
+RecoveryWakeLease recoveryWake;
+
+ICEConnect(int allindex,const passhost_t &host);
+void reloadNetworkConfig(const passhost_t &host);
 ~ICEConnect() {
         finish=true;
         endConnectionHere();
+        cancelLocalSignal();
+        stopCandidateReader();
+        stopTurnStreams();
         }
 void endConnectionHere() {
        LOGGERICE("%d: endConnectionHere\n",side);
        isConnected=false;
        endConnect=true;
+       recoveryWake.cancel();
+       cancelRendezvous();
+       cancelGenerationWatch();
         icedata[1].setshutdown(); 
         icedata[0].setshutdown();
         startSending.clear();
@@ -98,19 +150,172 @@ void endConnectionHere() {
         startDone.clear();
         startDone.notify_all();
        }
+bool requestReconnectIfCurrent(juice_agent_t *candidate,uint64_t generation,
+                               bool protectRecovery=false) {
+       if(!recoveryWake.restart(generation,protectRecovery&&side,[&] {
+           if(!isCurrentAgent(candidate,generation))
+               return false;
+           bool expected=false;
+           if(!endConnect.compare_exchange_strong(expected,true))
+               return false;
+           return true;
+       })) return false;
+       isConnected=false;
+       cancelRendezvous();
+       cancelGenerationWatch();
+       icedata[1].setshutdown();
+       icedata[0].setshutdown();
+       startSending.clear();
+       startSending.notify_all();
+       startDone.clear();
+       startDone.notify_all();
+       return true;
+       }
 private:
 //uint32_t initrunning=0;
 std::atomic_flag initrunning{};
 public:
+std::shared_ptr<const std::atomic_bool> currentRendezvousCancellation() {
+        std::lock_guard<std::mutex> lock(rendezvousMutex);
+        return rendezvousCancellation;
+        }
+void cancelRendezvous() {
+        std::lock_guard<std::mutex> lock(rendezvousMutex);
+        rendezvousCancellation->store(true,std::memory_order_release);
+        }
+void beginRendezvous() {
+        std::lock_guard<std::mutex> lock(rendezvousMutex);
+        rendezvousCancellation->store(true,std::memory_order_release);
+        rendezvousCancellation=std::make_shared<std::atomic_bool>(false);
+        }
+std::shared_ptr<const std::atomic_bool> beginGenerationWatch() {
+        std::lock_guard<std::mutex> lock(generationWatchMutex);
+        generationWatchCancellation->store(true,std::memory_order_release);
+        generationWatchCancellation=std::make_shared<std::atomic_bool>(false);
+        return generationWatchCancellation;
+        }
+void cancelGenerationWatch() {
+        std::lock_guard<std::mutex> lock(generationWatchMutex);
+        generationWatchCancellation->store(true,std::memory_order_release);
+        }
+bool prepareRendezvousGeneration();
+std::string currentRendezvousGeneration();
+void setAcceptedLocalPeerGeneration(std::string_view generation) {
+        std::lock_guard<std::mutex> lock(acceptedLocalPeerGenerationMutex);
+        acceptedLocalPeerGeneration.assign(generation);
+        }
+std::string currentAcceptedLocalPeerGeneration() {
+        std::lock_guard<std::mutex> lock(acceptedLocalPeerGenerationMutex);
+        return acceptedLocalPeerGeneration;
+        }
+void clearAcceptedLocalPeerGeneration() {
+        std::lock_guard<std::mutex> lock(acceptedLocalPeerGenerationMutex);
+        acceptedLocalPeerGeneration.clear();
+        }
+std::shared_ptr<LocalICESignalSession> currentLocalSignal() {
+        std::lock_guard<std::mutex> lock(localSignalMutex);
+        return localSignal;
+        }
+void replaceLocalSignal(std::shared_ptr<LocalICESignalSession> replacement) {
+        std::shared_ptr<LocalICESignalSession> previous;
+        {
+        std::lock_guard<std::mutex> lock(localSignalMutex);
+        previous=std::exchange(localSignal,std::move(replacement));
+        }
+        if(previous)
+            previous->stop();
+        }
+void cancelLocalSignal() {
+        replaceLocalSignal(nullptr);
+        }
+RendezvousEndpoint activeRendezvousEndpoint() {
+        std::lock_guard<std::mutex> lock(activeRendezvousMutex);
+        return activeRendezvous;
+        }
+void setActiveRendezvous(size_t index) {
+        std::lock_guard<std::mutex> lock(activeRendezvousMutex);
+        activeRendezvous=rendezvousEndpoints[index];
+        activeRendezvousIndex.store(index,std::memory_order_release);
+        }
+template<class Function,class... Args>
+void startCandidateReader(Function &&function,Args &&...args) {
+        // A previous reader was cancelled with its own rendezvous generation;
+        // cancelling here would hit the negotiation that is starting.
+        joinCandidateReader();
+        candidateReaderFinished.store(false,std::memory_order_release);
+        std::lock_guard<std::mutex> lock(candidateReaderMutex);
+        candidateReader=std::jthread(
+            [this](std::stop_token,auto function,auto... args) {
+                function(std::move(args)...);
+                candidateReaderFinished.store(true,std::memory_order_release);
+                },
+            std::forward<Function>(function),std::forward<Args>(args)...);
+        }
+void joinCandidateReader() {
+        std::jthread reader;
+        {
+        std::lock_guard<std::mutex> lock(candidateReaderMutex);
+        reader=std::move(candidateReader);
+        }
+        if(!reader.joinable())
+            return;
+        if(reader.get_id()==std::this_thread::get_id()) {
+            reader.detach();
+            return;
+            }
+        reader.join();
+        }
+void stopCandidateReader() {
+        cancelRendezvous();
+        joinCandidateReader();
+        }
+bool isICE() const override { return true; }
 virtual int setindex(int in) override{
         LOGGER("setindex(%d)\n",in);
+        const bool moved=in!=allindex;
         icedata[1].allindex=in;
         icedata[0].allindex=in;
-        return Connect::setindex(in);
+        const int res=Connect::setindex(in);
+        if(moved) {
+            // deletehost moved this host down a slot. Whatever runs against the old
+            // slot stops; the receiver wakes, sees the move and restarts at the new one.
+            endConnectionHere();
+            {
+            std::lock_guard<std::mutex> lck(receiveThreadMutex);
+            wakeReceiver=true;
+            }
+            receiveThreadCon.notify_one();
+            }
+        return res;
         }
-#ifdef RESETAGENT
-       bool recreateAgent=false;
-#endif
+int cloneTransportCode() const override {
+        const juice_state_t currentState = state.load();
+        return isConnected.load() &&
+                       (currentState == JUICE_STATE_CONNECTED ||
+                        currentState == JUICE_STATE_COMPLETED)
+                   ? selectedCloneTransport.load()
+                   : clone_transport_unknown;
+        }
+bool isCurrentAgent(juice_agent_t *candidate) const {
+        return candidate && !finish.load() && agent.load() == candidate;
+        }
+bool isCurrentAgent(juice_agent_t *candidate, uint64_t generation) const {
+        return isCurrentAgent(candidate) && agentGeneration.load() == generation;
+        }
+uint64_t currentAgentGeneration() const {
+        return agentGeneration.load();
+        }
+void advanceAgentGeneration() {
+        static std::atomic<uint64_t> nextGeneration{1};
+        agentGeneration.store(nextGeneration.fetch_add(1), std::memory_order_release);
+        }
+bool claimReceiverThread() {
+        bool expected=false;
+        return receiverThreadRunning.compare_exchange_strong(expected, true);
+        }
+void releaseReceiverThread() {
+        receiverThreadRunning.store(false);
+        }
  int newConnection(int allindex) {
         setindex(allindex);
         if(initrunning.test_and_set()) {
@@ -120,18 +325,13 @@ virtual int setindex(int in) override{
 
         LOGGER("start newConnection(%d)\n",allindex);
         destruct _{[this]{initrunning.clear();}};
+        cancelRendezvous();
+        cancelGenerationWatch();
+        cancelLocalSignal();
+        stopCandidateReader();
+        turnRelayRotation.failedAttempt(currentAgentGeneration());
         auto wasagent=agent.exchange(nullptr);
-
-#ifdef RESETAGENT
-       extern bool shouldRecreateAgentsForTurnRefresh();
-       if(recreateAgent||shouldRecreateAgentsForTurnRefresh()) {
-          extern void   recreateAgents();
-          if(!recreateAgent)
-              recreateAgents();
-          recreateAgent=false;
-#else 
-        {
-#endif
+        advanceAgentGeneration();
         if(wasagent) {
             LOGGER("1: juice_destroy(%p)\n",wasagent);
             #ifndef NOLOG
@@ -141,45 +341,64 @@ virtual int setindex(int in) override{
             #ifndef NOLOG
             juice_set_log_level(juice_log_level);
             #endif
-            wasagent=nullptr;
             }
-          }
+        stopTurnStreams();
         icedata[1].reCreated(); 
         icedata[0].reCreated(); 
         resetStart();
         wakeReceiver=false;
-        
-        juice_agent *theagent;
-#ifdef RESETAGENT
-        if(wasagent) {
-                LOGGER("newConnection(%d): resetAgent(%p)\n",allindex,wasagent);
-                 resetAgent(wasagent);
-                 theagent=wasagent;
-                 }
-       else
-#endif
-        {
-            theagent=createAgent( allindex);
-            }
+        selectedCloneTransport.store(clone_transport_unknown);
+        generationWatchCapability.store(0,std::memory_order_release);
+        isConnected=false;
+        endConnect=false;
+        remoteDescriptionSet=false;
+        remoteDescriptionWasLocal=false;
+        clearAcceptedLocalPeerGeneration();
+        reloadNetworkConfig(getBackupHosts()[allindex]);
+        beginRendezvous();
+        if(!prepareRendezvousGeneration()) {
+                phase=FailedInitAgent;
+                endConnect=true;
+                recoveryWake.cancel();
+                return -1;
+                }
+        phase=NewConnection;
+
+        juice_agent *theagent=createAgent(allindex);
+        if(!theagent) {
+                stopTurnStreams();
+                phase=FailedInitAgent;
+                endConnect=true;
+                recoveryWake.cancel();
+                cancelGenerationWatch();
+                return -1;
+                }
+        // Publish the new agent before negotiation begins. libjuice can invoke
+        // state and candidate callbacks synchronously from initAgent().
+        agent.store(theagent);
        if(!initAgent(theagent,allindex)) {
                 phase=FailedInitAgent;
-//                auto wasagent=agent; agent=nullptr;
+                cancelGenerationWatch();
                 LOGGER("end ICEConnect::newConnection failed allindex=%d, juice_destroy(%p)\n",allindex,theagent);
-                if(theagent) {
+                stopCandidateReader();
+                turnRelayRotation.failedAttempt(currentAgentGeneration());
+                auto current=agent.exchange(nullptr);
+                advanceAgentGeneration();
+                if(current) {
             #ifndef NOLOG
                     juice_set_log_level(JUICE_LOG_LEVEL_VERBOSE);
                 #endif
-                    juice_destroy(theagent);
+                    juice_destroy(current);
             #ifndef NOLOG
                     juice_set_log_level(juice_log_level);
                 #endif
                     }
+                stopTurnStreams();
+                endConnect=true;
+                recoveryWake.cancel();
                 return -1;
                 }
-        endConnect=false;
-        agent.store(theagent);
         LOGGERICE("end ICEConnect::newConnection(%d) agent=%p\n",allindex,agent.load());
-        phase=NewConnection;
         return 1;
         }
 
@@ -196,6 +415,7 @@ void sayEndConnection(){
         }
 void endConnection() override{
         sayEndConnection();
+        cancelLocalSignal();
 //        auto wasagent=agent; agent=nullptr;
         if(initrunning.test_and_set()) {
                 LOGGERICE("%d: ICEConnect::endConnection allindex=%d agent=%p, but initrunning\n",side,allindex,agent.load());
@@ -203,13 +423,10 @@ void endConnection() override{
                 }
         destruct _{[this]{initrunning.clear();}};
         LOGGERICE("%d: ICEConnect::endConnection allindex=%d agent=%p\n",side,allindex,agent.load());
-        juice_agent *wasagent;
-
-#ifdef RESETAGENT
-        if(finish)
-#endif
-        {
-        wasagent=agent.exchange(nullptr);
+        stopCandidateReader();
+        turnRelayRotation.failedAttempt(currentAgentGeneration());
+        juice_agent *wasagent=agent.exchange(nullptr);
+        advanceAgentGeneration();
         if(wasagent) {
             LOGGER("endConnection: juice_destroy(%p)\n",wasagent);
             #ifndef NOLOG
@@ -220,19 +437,18 @@ void endConnection() override{
             juice_set_log_level(juice_log_level);
             #endif
             } 
-        }
+        stopTurnStreams();
 #ifndef NOLOG
-#ifdef RESETAGENT
-        else {
-            wasagent=agent.load();
-            }
-#endif
         LOGGERICE("%d: end ICEConnect::endConnection allindex=%d set agent=%p\n",side,allindex, wasagent);
 #endif
         }
 int  connect(const passhost_t *pass) {
-        icedata[0].reStarted();
-        icedata[1].reStarted();
+        // A fast local negotiation can receive the peer's first ASK before
+        // the sender worker reaches connect(). Do not discard that valid
+        // request while resetting the already-connected transport.
+        const bool preservePeerRequest=isConnected.load();
+        icedata[0].reStarted(preservePeerRequest);
+        icedata[1].reStarted(preservePeerRequest);
         int index=gethostindex(pass);
         if(endConnect)   {
             LOGGERICE("allindex=%d %s %d: ICE::Connect::connect endConnection\n",allindex,pass->getICEname().data(),pass->side);
@@ -243,6 +459,10 @@ int  connect(const passhost_t *pass) {
             return newConnection(index);
             }
         if(!isConnected)   {
+            if(agent.load()&&!endConnect.load()) {
+                LOGGERICE("allindex=%d %s %d: ICE::Connect::connect keep pending agent\n",allindex,pass->getICEname().data(),pass->side);
+                return 0;
+                }
             LOGGERICE("allindex=%d %s %d: ICE::Connect::connect !isConnection\n",allindex,pass->getICEname().data(),pass->side);
             return newConnection(index);
             }
@@ -302,7 +522,11 @@ virtual ssize_t  s_recvni(void *buf, size_t len) override {
            LOGGERICE("ICEConnect::s_recvni(%p,%d) not connected\n",buf,len);
            return -1;
            }
-        auto ret= icedata[0].receive(agent.load(),(char *)buf, len);
+        // The sender only reads handshake replies and acks. Once a reconnect
+        // left the two sides' transaction ids one apart, each waited for the
+        // other forever with the link up; TCP's 60 s SO_RCVTIMEO ends that wait,
+        // so give ICE the same and let the sender reconnect.
+        auto ret= icedata[0].receive(agent.load(),(char *)buf, len,60);
         LOGGERICE("ICEConnect::s_recvni(%p,%d)=%d\n",buf,len,ret);
         return ret;
         }
@@ -378,6 +602,9 @@ virtual  int  getReceiverIdent() const override {
 virtual  int  getSenderIdent() const override {
     return getIdent(); 
     };
+uint64_t senderConnectionGeneration() const override {
+    return currentAgentGeneration();
+    }
 
 
  virtual  bool  isConnectedReceiver() const override {
@@ -409,6 +636,7 @@ void notConnected() {
     }
 void setConnected() {
     isConnected=true;
+    recoveryWake.connected(currentAgentGeneration());
     LOGGERICE("%d setConnected, shutdown=false\n",side);
     icedata[0].shutdown=false;
     icedata[1].shutdown=false;

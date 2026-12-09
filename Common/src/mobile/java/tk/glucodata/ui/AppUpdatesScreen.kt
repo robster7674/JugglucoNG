@@ -2,6 +2,7 @@
 
 package tk.glucodata.ui
 
+import androidx.compose.material3.ButtonDefaults
 import android.text.format.DateUtils
 import android.text.format.Formatter
 import androidx.compose.foundation.layout.Arrangement
@@ -19,25 +20,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.DeveloperMode
-import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.NewReleases
-import androidx.compose.material.icons.filled.NotificationsActive
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.Smartphone
-import androidx.compose.material.icons.filled.Storefront
-import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -46,7 +33,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -63,6 +49,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
 import tk.glucodata.BuildConfig
 import tk.glucodata.R
+import tk.glucodata.ui.components.AppTopBar
 import tk.glucodata.ui.components.CardPosition
 import tk.glucodata.ui.components.SectionLabel
 import tk.glucodata.ui.components.SettingsItem
@@ -73,6 +60,7 @@ import tk.glucodata.update.UpdateEligibility
 import tk.glucodata.update.UpdateError
 import tk.glucodata.update.UpdateSource
 import tk.glucodata.update.UpdateStage
+import tk.glucodata.ui.symbols.Symbols
 
 /**
  * "App updates" — the detail screen behind the Data management entry.
@@ -92,16 +80,9 @@ fun AppUpdatesScreen(navController: NavController) {
     Scaffold(
         contentWindowInsets = WindowInsets(0.dp),
         topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.app_updates_title)) },
-                navigationIcon = {
-                    IconButton(onClick = { navController.popBackStack() }) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.navigate_back)
-                        )
-                    }
-                }
+            AppTopBar(
+                title = stringResource(R.string.app_updates_title),
+                onNavigateBack = { navController.popBackStack() },
             )
         }
     ) { padding ->
@@ -135,7 +116,7 @@ fun AppUpdatesScreen(navController: NavController) {
                         Formatter.formatShortFileSize(context, update.artifact.sizeBytes)
                     )
                 } ?: stringResource(R.string.app_updates_latest_none),
-                icon = Icons.Filled.NewReleases,
+                icon = Symbols.NewReleasesFilled,
                 iconTint = MaterialTheme.colorScheme.secondary,
                 position = CardPosition.BOTTOM
             )
@@ -176,7 +157,7 @@ fun AppUpdatesScreen(navController: NavController) {
                     textAlign = TextAlign.Center,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 10.dp, start = 16.dp, end = 16.dp)
+                        .padding(top = 8.dp, start = 16.dp, end = 16.dp)
                 )
             }
             Spacer(Modifier.height(16.dp))
@@ -185,18 +166,19 @@ fun AppUpdatesScreen(navController: NavController) {
 
             SettingsSwitchItem(
                 title = stringResource(R.string.app_updates_auto_title),
+                searchAnchor = SettingsSearchAnchors.forRow(R.string.app_updates_auto_title),
                 subtitle = stringResource(R.string.app_updates_auto_desc),
                 checked = state.autoCheckEnabled,
-                icon = Icons.Filled.NotificationsActive,
+                icon = Symbols.NotificationsActiveFilled,
                 iconTint = MaterialTheme.colorScheme.secondary,
                 position = CardPosition.TOP,
                 onCheckedChange = { AppUpdateController.setAutoCheckEnabled(context, it) }
             )
             SettingsItem(
                 title = stringResource(R.string.app_updates_source_title),
+                searchAnchor = SettingsSearchAnchors.forRow(R.string.app_updates_source_title),
                 subtitle = state.updateSource,
-                showArrow = true,
-                icon = Icons.Filled.Link,
+                icon = Symbols.LinkFilled,
                 iconTint = MaterialTheme.colorScheme.secondary,
                 position = CardPosition.BOTTOM,
                 onClick = { showSourceDialog = true }
@@ -252,18 +234,18 @@ private fun CheckForUpdatesButton(
     val content: @Composable RowScope.() -> Unit = {
         if (checking) {
             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.app_updates_state_checking))
         } else {
-            Icon(Icons.Filled.Refresh, contentDescription = null)
-            Spacer(Modifier.width(10.dp))
+            Icon(Symbols.RefreshFilled, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.app_updates_action_check))
         }
     }
     if (emphasised) {
-        Button(onClick = onClick, enabled = !checking, modifier = modifier, content = content)
+        Button(onClick = onClick, enabled = !checking, modifier = modifier, content = content, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.ContentPadding)
     } else {
-        OutlinedButton(onClick = onClick, enabled = !checking, modifier = modifier, content = content)
+        OutlinedButton(onClick = onClick, enabled = !checking, modifier = modifier, content = content, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.ContentPadding)
     }
 }
 
@@ -279,7 +261,7 @@ private fun UnsupportedCard(state: AppUpdateUiState) {
                 accent = MaterialTheme.colorScheme.secondary,
                 title = stringResource(R.string.app_updates_unsupported_store_title),
                 body = stringResource(R.string.app_updates_unsupported_store_body, installer),
-                icon = Icons.Filled.Storefront
+                icon = Symbols.StorefrontFilled
             )
         }
 
@@ -287,7 +269,7 @@ private fun UnsupportedCard(state: AppUpdateUiState) {
             accent = MaterialTheme.colorScheme.secondary,
             title = stringResource(R.string.app_updates_unsupported_debug_title),
             body = stringResource(R.string.app_updates_unsupported_debug_body),
-            icon = Icons.Filled.DeveloperMode
+            icon = Symbols.DeveloperModeFilled
         )
     }
 }
@@ -301,7 +283,7 @@ private fun InstalledVersionRow(position: CardPosition) {
             BuildConfig.BASE_VERSION_NAME,
             BuildConfig.VERSION_CODE
         ),
-        icon = Icons.Filled.Smartphone,
+        icon = Symbols.SmartphoneFilled,
         iconTint = MaterialTheme.colorScheme.secondary,
         position = position
     )
@@ -344,19 +326,19 @@ private fun UpdateSourceDialog(
                 )
                 if (!isDefault) {
                     Spacer(Modifier.height(4.dp))
-                    TextButton(onClick = { onSave(null) }) {
+                    TextButton(onClick = { onSave(null) }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
                         Text(stringResource(R.string.app_updates_source_reset))
                     }
                 }
             }
         },
         confirmButton = {
-            TextButton(enabled = valid, onClick = { onSave(text) }) {
+            TextButton(enabled = valid, onClick = { onSave(text) }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
                 Text(stringResource(R.string.app_updates_action_save))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+            TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) { Text(stringResource(R.string.cancel)) }
         }
     )
 }

@@ -353,7 +353,10 @@ struct Tings {
   union {
     struct {
       BroadcastListeners<2> librelinkBroadcast;
-      BroadcastListeners<3> everSenseBroadcast;
+      // Was the EverSense broadcast, removed. The slot stays: this struct is
+      // mmap'd straight off disk, so dropping it would shift every field
+      // after it and misread existing settings files.
+      BroadcastListeners<3> unusedBroadcast3;
       BroadcastListeners<10> xdripBroadcast;
       BroadcastListeners<10> glucodataBroadcast;
     };
@@ -403,7 +406,19 @@ struct Tings {
   int32_t reserved3;
   float64_t loadtime;
   uint32_t glucoseMeterNR;
-  uint32_t reserved4;
+  // Was `uint32_t reserved4`: zero in every settings file written so far, upstream's
+  // included. It keeps its size and place so the mmap'd layout does not move; bit 0 is
+  // "LibreView: stop at the sensor's official end", so a file written before it existed
+  // reads as off and uploads keep covering the sensor's grace hours.
+  uint32_t libreviewFlags;
+  static constexpr uint32_t libreviewOfficialEndBit = 1u;
+  bool libreviewOfficialEnd() const {
+    return libreviewFlags & libreviewOfficialEndBit;
+  }
+  void setLibreviewOfficialEnd(bool on) {
+    libreviewFlags = on ? (libreviewFlags | libreviewOfficialEndBit)
+                        : (libreviewFlags & ~libreviewOfficialEndBit);
+  }
   GlucoseMeter glucosemeters[maxglucosemeters];
 
   template <typename Self> auto *getGlucoseMeter(this Self &&self, int index) {
@@ -443,6 +458,13 @@ struct Tings {
     if (!meter)
       meter = self.newGlucoseMeter(deviceName);
     return meter;
+  }
+  // Settings files written before httpport was populated leave it zero. The
+  // desktop build has always read this field; on Android the port was hardcoded
+  // at the call sites instead, so an install upgrading into an editable port
+  // must not be told the server runs on port 0.
+  uint16_t effectivehttpport() const {
+    return httpport ? httpport : static_cast<uint16_t>(defaulthttpport);
   }
   void defaultshows() {
     showcalibrated = false;

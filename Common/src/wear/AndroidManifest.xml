@@ -95,15 +95,34 @@
                 <data android:host="*" android:pathPrefix="/messages" android:scheme="wear" />
                 <data android:host="*" android:pathPrefix="/netinfo" android:scheme="wear" />
                 <data android:host="*" android:pathPrefix="/sensorhandoff" android:scheme="wear" />
-                <data android:host="*" android:pathPrefix="/settings" android:scheme="wear" />
                 <data android:host="*" android:pathPrefix="/start" android:scheme="wear" />
                 <data android:host="*" android:pathPrefix="/wake" android:scheme="wear" />
                 <data android:host="*" android:pathPrefix="/wakestream" android:scheme="wear" />
+                <data android:host="*" android:pathPrefix="/protocol" android:scheme="wear" />
+                <data android:host="*" android:pathPrefix="/alertack" android:scheme="wear" />
                 <data android:host="*" android:pathPrefix="/sync2" android:scheme="wear" />
-            </intent-filter>
+                <!-- Every path this service handles must be listed: a
+                     WearableListenerService is only delivered the prefixes its
+                     filter names, so an unlisted one is dropped in silence. -->
+                <data android:host="*" android:pathPrefix="/displayprefs" android:scheme="wear" />
+                <data android:host="*" android:pathPrefix="/glucosecolors" android:scheme="wear" />
+                <data android:host="*" android:pathPrefix="/toggles" android:scheme="wear" />
+                            <data android:host="*" android:pathPrefix="/askforstart" android:scheme="wear" />
+                <data android:host="*" android:pathPrefix="/calibrate" android:scheme="wear" />
+                <data android:host="*" android:pathPrefix="/sensorclaimstatus" android:scheme="wear" />
+</intent-filter>
          </service>
 
       <!--  android:icon="@drawable/ic_launcher" -->
+  <service
+            android:name="tk.glucodata.tile.GlucoseTileService"
+            android:exported="true"
+            android:label="@string/wear_glucose_tile_label"
+            android:permission="com.google.android.wearable.permission.BIND_TILE_PROVIDER">
+            <intent-filter>
+                <action android:name="androidx.wear.tiles.action.BIND_TILE_PROVIDER" />
+            </intent-filter>
+        </service>
   <service
             android:name=".glucosecomplication.ArrowDataSourceService"
             android:exported="true"
@@ -117,10 +136,110 @@
 
             <meta-data
                 android:name="android.support.wearable.complications.SUPPORTED_TYPES"
-                android:value="SMALL_IMAGE" />
+                android:value="ICON,SMALL_IMAGE" />
             <meta-data
                 android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
                 android:value="0" />
+        </service>
+  <service
+            android:name=".glucosecomplication.ChartDataSourceService"
+            android:exported="true"
+
+            android:icon="@drawable/arrowblackwhite"
+            android:label="@string/glucosechartcomplicationlabel"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="LARGE_IMAGE,SMALL_IMAGE,LONG_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="0" />
+        </service>
+  <service
+            android:name=".glucosecomplication.ChartValueDataSourceService"
+            android:exported="true"
+
+            android:icon="@drawable/arrowblackwhite"
+            android:label="@string/glucosechartvaluecomplicationlabel"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="LARGE_IMAGE,SMALL_IMAGE,LONG_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="0" />
+        </service>
+  <service
+            android:name=".glucosecomplication.ChartValueArrowDataSourceService"
+            android:exported="true"
+
+            android:icon="@drawable/arrowblackwhite"
+            android:label="@string/glucosechartvaluearrowcomplicationlabel"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="LARGE_IMAGE,SMALL_IMAGE,LONG_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="0" />
+        </service>
+  <service
+            android:name=".glucosecomplication.ChartFullDataSourceService"
+            android:exported="true"
+
+            android:icon="@drawable/arrowblackwhite"
+            android:label="@string/glucosechartfullcomplicationlabel"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="LARGE_IMAGE,SMALL_IMAGE,LONG_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="0" />
+        </service>
+        <service
+            android:name=".glucosecomplication.MultiSensorDataSourceService"
+            android:exported="true"
+            android:icon="@drawable/valuemgdl"
+            android:label="@string/wear_multi_sensor_complication"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+            <meta-data android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="SMALL_IMAGE,LONG_TEXT,LARGE_IMAGE" />
+            <meta-data android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="300" />
+        </service>
+        <service
+            android:name=".glucosecomplication.MultiSensorArrowDataSourceService"
+            android:exported="true"
+            android:icon="@drawable/valuemgdl"
+            android:label="@string/wear_multi_sensor_arrow_complication"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+            <meta-data android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="SMALL_IMAGE,LONG_TEXT,LARGE_IMAGE" />
+            <meta-data android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="300" />
         </service>
   <service
             android:name=".glucosecomplication.NumberDataSourceService"
@@ -135,7 +254,7 @@
 
             <meta-data
                 android:name="android.support.wearable.complications.SUPPORTED_TYPES"
-                android:value="SMALL_IMAGE,SHORT_TEXT,RANGED_VALUE" />
+                android:value="SMALL_IMAGE,SHORT_TEXT,LONG_TEXT,RANGED_VALUE" />
             <meta-data
                 android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
                 android:value="0" />
@@ -152,7 +271,7 @@
 
             <meta-data
                 android:name="android.support.wearable.complications.SUPPORTED_TYPES"
-                android:value="LARGE_IMAGE,SMALL_IMAGE,SHORT_TEXT,RANGED_VALUE" />
+                android:value="LARGE_IMAGE,SMALL_IMAGE,SHORT_TEXT,LONG_TEXT,RANGED_VALUE" />
             <meta-data
                 android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
                 android:value="0" />
@@ -187,7 +306,7 @@
 
             <meta-data
                 android:name="android.support.wearable.complications.SUPPORTED_TYPES"
-                android:value="ICON,SHORT_TEXT,RANGED_VALUE"/>
+                android:value="ICON,SHORT_TEXT,LONG_TEXT,RANGED_VALUE"/>
             <meta-data
                 android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
                 android:value="0" />
@@ -204,7 +323,7 @@
 
             <meta-data
                 android:name="android.support.wearable.complications.SUPPORTED_TYPES"
-                android:value="SHORT_TEXT,RANGED_VALUE"/>
+                android:value="SHORT_TEXT,LONG_TEXT,RANGED_VALUE"/>
             <meta-data
                 android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
                 android:value="0" />

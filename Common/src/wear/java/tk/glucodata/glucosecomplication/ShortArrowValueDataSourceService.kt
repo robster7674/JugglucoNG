@@ -48,7 +48,20 @@ import tk.glucodata.R
 import java.lang.Math.min
 
 class ShortArrowValueDataSourceService: SuspendingComplicationDataSourceService()  {
-private var glview: GlucoseValue? =null
+    /**
+     * Arrow plus the reading's time, drawn by ComplicationRenderer so the angle
+     * and colour match the app rather than the legacy geometry.
+     */
+    private fun arrowTimeBitmap(rate: Float, timeMillis: Long): android.graphics.Bitmap =
+        // Arrow over the reading's time. The time is the whole difference
+        // between this complication and the plain Value + arrow.
+        ComplicationRenderer.arrowWithTimeBitmap(
+            ICON_PX, rate, timeMillis, ComplicationRenderer.ICON_TINT,
+        )
+
+    private val ICON_PX = 256
+
+private var glview: WearComplicationValue? =null
 
     override fun onComplicationActivated( complicationInstanceId: Int, type: ComplicationType) {
         Log.d(LOG_ID, "onComplicationActivated(): $complicationInstanceId")
@@ -56,18 +69,18 @@ private var glview: GlucoseValue? =null
     override fun onComplicationDeactivated(complicationInstanceId: Int) {
         Log.d(LOG_ID, "onComplicationDeactivated(): $complicationInstanceId")
     }
-fun getview(type: ComplicationType):GlucoseValue {
+fun getview(type: ComplicationType):WearComplicationValue {
      if(glview==null) {
         val width:Int = 150
         val height:Int = 150
-         glview= GlucoseValue(width,height)
+         glview= WearComplicationValue(width,height)
          }
-      return glview as GlucoseValue;
+      return glview as WearComplicationValue;
       }
     override fun getPreviewData(type: ComplicationType): ComplicationData {
       val reading = GlucoseComplicationData.previewReading()
       val tapAction = GlucoseComplicationData.tapAction()
-      val icon=Icon.createWithBitmap( getview(type).getArrowTimeBitmap(reading.timeMillis,reading.rate));
+      val icon=Icon.createWithBitmap( arrowTimeBitmap(reading.rate, reading.timeMillis));
        Log.i(LOG_ID,"getPreviewData $type")
          return when (type) {
              SHORT_TEXT -> GlucoseComplicationData.shortValueData(
@@ -75,7 +88,13 @@ fun getview(type: ComplicationType):GlucoseValue {
                  "Small Glucose",
                  tapAction,
                  icon,
-             )
+              )
+             LONG_TEXT -> GlucoseComplicationData.longTextData(
+                 reading,
+                 "Small Glucose",
+                 tapAction,
+                 icon,
+              )
              RANGED_VALUE -> GlucoseComplicationData.rangedValueData(
                  reading,
                  "Small Glucose",
@@ -108,7 +127,7 @@ fun getview(type: ComplicationType):GlucoseValue {
          }
       else {
 
-            val bitmap=getview(type).getArrowTimeBitmap(glucose.timeMillis,glucose.rate);
+            val bitmap=arrowTimeBitmap(glucose.rate, glucose.timeMillis);
             Log.i(LOG_ID," glucose==${glucose.text}")
                 val image=Icon.createWithBitmap(bitmap)
              return when (type) {
@@ -118,12 +137,18 @@ fun getview(type: ComplicationType):GlucoseValue {
                      complicationPendingIntent,
                      image,
                  )
+                 LONG_TEXT -> GlucoseComplicationData.longTextData(
+                     glucose,
+                     "Small Glucose",
+                     complicationPendingIntent,
+                     image,
+                      )
                  else -> GlucoseComplicationData.shortValueData(
                      glucose,
                      "Small Glucose",
                      complicationPendingIntent,
                      image,
-                 )
+                      )
              }
             }
     }

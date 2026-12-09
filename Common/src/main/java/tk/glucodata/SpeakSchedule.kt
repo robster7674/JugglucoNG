@@ -22,6 +22,7 @@ object SpeakSchedule {
 
     fun setEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply()
+        VoiceReadings.changed()
     }
 
     fun getStartMinutes(context: Context): Int =
@@ -40,6 +41,7 @@ object SpeakSchedule {
             }
         }
         prefs(context).edit().putInt(KEY_START, clamped).apply()
+        VoiceReadings.changed()
     }
 
     fun setEndMinutes(context: Context, minutes: Int) {
@@ -52,6 +54,7 @@ object SpeakSchedule {
             }
         }
         prefs(context).edit().putInt(KEY_END, clamped).apply()
+        VoiceReadings.changed()
     }
 
     fun isWithinSchedule(context: Context): Boolean {

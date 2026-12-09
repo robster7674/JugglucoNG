@@ -27,6 +27,7 @@ object SibionicsRegistry {
     private const val PREF_PROTOCOL_PREFIX = "sibionics_managed_protocol_"
     private const val PREF_VARIANT_PREFIX = "sibionics_managed_variant_"
     private const val PREF_AUTH_KEY_HINT_PREFIX = "sibionics_managed_auth_key_hint_"
+    private const val PREF_PROBE_CODE_PREFIX = "sibionics_managed_probe_code_"
     private const val PREF_SHORT_CODE_PREFIX = "sibionics_managed_short_code_"
     private const val PREF_LAST_GLUCOSE_MGDL_PREFIX = "sibionics_managed_last_glucose_mgdl_"
     private const val PREF_LAST_RAW_MGDL_PREFIX = "sibionics_managed_last_raw_mgdl_"
@@ -36,6 +37,7 @@ object SibionicsRegistry {
     private const val PREF_RESET_POSTPONED_UNTIL_PREFIX = "sibionics_managed_reset_postponed_until_"
     private const val PREF_RESET_REMINDER_AT_PREFIX = "sibionics_managed_reset_reminder_at_"
     private const val PREF_RESET_REQUESTED_PREFIX = "sibionics_managed_reset_requested_"
+    private const val PREF_AUTO_RESET_NOT_BEFORE_PREFIX = "sibionics_managed_auto_reset_not_before_"
     private const val PREF_CUSTOM_ALGORITHM_PREFIX = "sibionics_managed_custom_algorithm_"
     private const val PREF_ALGORITHM_SELECTION_PREFIX = "sibionics_managed_algorithm_selection_"
     private const val PREF_ALGORITHM_SENSITIVITY_PREFIX = "sibionics_managed_algorithm_sensitivity_"
@@ -74,6 +76,7 @@ object SibionicsRegistry {
         val shortCode: String,
         val bleName: String,
         val qrDerived: Boolean,
+        val probeCode: String = "",
     )
 
     fun prefs(context: Context): SharedPreferences =
@@ -177,10 +180,20 @@ object SibionicsRegistry {
             shortCode = shortCode,
             bleName = resolvedBleName,
             qrDerived = framedQrName != null,
+            probeCode = if (variant == SibionicsConstants.Variant.SIBIONICS2) {
+                supportedQrMatch(rawInput)?.groupValues?.get(2)
+                    ?.takeIf { SibionicsProbeSensitivity.tryDecode(it) != null }.orEmpty()
+            } else "",
         )
     }
 
+    /**
+     * @param variantIsUserChoice true only when the caller is the setup flow acting on a type the
+     *   user just picked. Every other caller inherits the recorded type: nothing the driver
+     *   observes on air may re-type a sensor. See [SibionicsVariantLock].
+     */
     @JvmStatic
+    @JvmOverloads
     fun ensureSensorRecord(
         context: Context,
         rawInput: String?,
@@ -189,18 +202,31 @@ object SibionicsRegistry {
         variant: SibionicsConstants.Variant,
         shortCodeOverride: String? = null,
         bleNameOverride: String? = null,
+        variantIsUserChoice: Boolean = false,
     ): SensorRecord {
-        val identity = buildIdentity(rawInput, bleNameOverride ?: displayName, variant)
+        val records = persistedRecords(context).toMutableList()
+        // The requested variant shapes the identity (only Sibionics 2 uses the structured V120
+        // serial), so resolve the locked variant first and rebuild the identity under it.
+        val probe = locateRecord(records, buildIdentity(rawInput, bleNameOverride ?: displayName, variant))
+        val lockedVariant = SibionicsVariantLock.variantForWrite(
+            existingVariant = records.getOrNull(probe)?.variant,
+            requestedVariant = variant,
+            isUserChoice = variantIsUserChoice,
+        )
+        if (lockedVariant != variant) {
+            Log.w(
+                SibionicsConstants.TAG,
+                "refusing to re-type ${records.getOrNull(probe)?.sensorId} as ${variant.id}; " +
+                    "it stays ${lockedVariant.id} until setup says otherwise",
+            )
+        }
+        val identity = buildIdentity(rawInput, bleNameOverride ?: displayName, lockedVariant)
         val sensorId = identity.sensorId
         val shortCode = shortCodeOverride
             ?.let { SibionicsConstants.normalizeBleName(it) }
             ?.takeIf { it.length == 8 }
             ?: identity.shortCode
-        val records = persistedRecords(context).toMutableList()
-        val idx = records.indexOfFirst {
-            it.matchesId(sensorId) ||
-                (identity.bleName.isNotBlank() && it.matchesId(identity.bleName))
-        }
+        val idx = if (lockedVariant == variant) probe else locateRecord(records, identity)
         val existing = records.getOrNull(idx)
         val normalizedAddress = SibionicsConstants.normalizeBleAddress(address)
             ?: SibionicsConstants.normalizeBleAddress(existing?.address)
@@ -218,20 +244,32 @@ object SibionicsRegistry {
             sensorId = sensorId,
             address = normalizedAddress,
             displayName = visible,
-            variant = variant,
+            variant = lockedVariant,
             shortCode = shortCode,
             bleName = bleName,
             legacyNativeName = existing?.legacyNativeName.orEmpty(),
         )
         if (idx >= 0) records[idx] = record else records.add(record)
         writeRecords(context, records)
-        saveVariant(context, sensorId, variant)
+        saveVariant(context, sensorId, lockedVariant)
         saveShortCode(context, sensorId, shortCode)
+        if (identity.probeCode.isNotEmpty()) {
+            prefs(context).edit().putString(PREF_PROBE_CODE_PREFIX + sensorId, identity.probeCode).apply()
+        } else if (lockedVariant != SibionicsConstants.Variant.SIBIONICS2) {
+            prefs(context).edit().remove(PREF_PROBE_CODE_PREFIX + sensorId).apply()
+        }
         ManagedSensorUiSignals.markDeviceListDirty()
         SensorIdentity.invalidateCaches()
         return record
     }
 
+    private fun locateRecord(records: List<SensorRecord>, identity: SetupIdentity): Int =
+        records.indexOfFirst {
+            it.matchesId(identity.sensorId) ||
+                (identity.bleName.isNotBlank() && it.matchesId(identity.bleName))
+        }
+
+    /** Setup adding a sensor: the one path allowed to state, or restate, what a sensor is. */
     @JvmStatic
     fun addSensorAndStart(
         context: Context,
@@ -248,7 +286,11 @@ object SibionicsRegistry {
             displayName = displayName,
             variant = variant,
             bleNameOverride = bleName,
+            variantIsUserChoice = true,
         )
+        SensorBluetooth.mygatts()?.filterIsInstance<SibionicsBleManager>()
+            ?.filter { record.matchesId(it.SerialNumber) }
+            ?.forEach { it.refreshProbeCalibration(context) }
         runCatching {
             if (tk.glucodata.Natives.getusebluetooth()) {
                 SensorBluetooth.updateDevices()
@@ -337,6 +379,7 @@ object SibionicsRegistry {
                 remove(PREF_PROTOCOL_PREFIX + id)
                 remove(PREF_VARIANT_PREFIX + id)
                 remove(PREF_SHORT_CODE_PREFIX + id)
+                remove(PREF_PROBE_CODE_PREFIX + id)
                 remove(PREF_LAST_GLUCOSE_MGDL_PREFIX + id)
                 remove(PREF_LAST_RAW_MGDL_PREFIX + id)
                 remove(PREF_LAST_READING_TIME_PREFIX + id)
@@ -347,6 +390,9 @@ object SibionicsRegistry {
                 remove(PREF_ALGORITHM_SENSITIVITY_PREFIX + id)
                 remove(PREF_LOCAL_REBUILD_FINGERPRINT_PREFIX + id)
                 remove(PREF_INTEGRATED_CALIBRATION_BASELINE_PREFIX + id)
+                // Goes with the start date it guards: a re-added sensor that keeps the old
+                // session's start must also keep the backoff after the reset it was sent.
+                remove(PREF_AUTO_RESET_NOT_BEFORE_PREFIX + id)
             }
             // A detached sensor must never execute a stale scheduled reset when
             // it is later re-added, even though its glucose continuation is kept.
@@ -442,6 +488,15 @@ object SibionicsRegistry {
                 ) {
                     return@forEach
                 }
+                // A SIBI: shell with no Kotlin record is not necessarily an orphan: a
+                // sensor mirrored over Clone is exactly that -- the record lives on the
+                // phone wearing it -- and finishing it here retired every mirrored
+                // Sibionics seconds after it arrived.
+                if (tk.glucodata.CloneSensorRegistry.isCloneSensor(nativeId) ||
+                    tk.glucodata.CloneSensorRegistry.isCloneSensor(fullNativeName)
+                ) {
+                    return@forEach
+                }
 
                 // Older builds could delete the Kotlin record while leaving this
                 // direct-stream shell active. Retire it before shared BLE restore
@@ -500,6 +555,30 @@ object SibionicsRegistry {
         }.apply()
     }
 
+    /**
+     * Records a detected sensor restart in one synchronous write: cursor 0, the
+     * reset algorithm state, and no start time or last reading - the state of a
+     * newly added sensor. One edit, committed, because a partial or lost write is
+     * the failure this guards: a cleared start time beside the old cursor and
+     * algorithm restores a session in which the new one's indices sit behind the
+     * old cursor and cannot prove a restart either, so every reading is dropped.
+     */
+    fun saveSessionRestart(context: Context, sensorId: String, state: ByteArray): Boolean =
+        prefs(context).edit().apply {
+            putInt(PREF_LAST_INDEX_PREFIX + sensorId, 0)
+            if (state.isEmpty()) {
+                remove(PREF_ALGORITHM_STATE_PREFIX + sensorId)
+            } else {
+                putString(PREF_ALGORITHM_STATE_PREFIX + sensorId, Base64.getEncoder().encodeToString(state))
+            }
+            remove(PREF_START_TIME_PREFIX + sensorId)
+            remove(PREF_LAST_READING_TIME_PREFIX + sensorId)
+            remove(PREF_LAST_GLUCOSE_MGDL_PREFIX + sensorId)
+            remove(PREF_LAST_RAW_MGDL_PREFIX + sensorId)
+            // The reset that was waiting for this restart has taken.
+            remove(PREF_AUTO_RESET_NOT_BEFORE_PREFIX + sensorId)
+        }.commit()
+
     fun clearAlgorithmState(context: Context, sensorId: String) {
         prefs(context).edit().remove(PREF_ALGORITHM_STATE_PREFIX + sensorId).apply()
     }
@@ -540,6 +619,21 @@ object SibionicsRegistry {
 
     fun isResetRequested(context: Context, sensorId: String): Boolean =
         prefs(context).getBoolean(PREF_RESET_REQUESTED_PREFIX + sensorId, false)
+
+    fun loadAutoResetNotBeforeMs(context: Context, sensorId: String): Long =
+        prefs(context).getLong(PREF_AUTO_RESET_NOT_BEFORE_PREFIX + sensorId, 0L)
+
+    /**
+     * The backoff after a reset went out. Kept on disk because the start date stays the
+     * old session's until the sensor shows a new one: a process restart in between would
+     * otherwise find a sensor past its deadline and send the reset again at once.
+     * Committed, since the case it guards is a process that dies seconds later.
+     */
+    fun saveAutoResetNotBeforeMs(context: Context, sensorId: String, notBeforeMs: Long) {
+        prefs(context).edit()
+            .putLong(PREF_AUTO_RESET_NOT_BEFORE_PREFIX + sensorId, notBeforeMs.coerceAtLeast(0L))
+            .commit()
+    }
 
     fun clearResetMaintenanceState(context: Context, sensorId: String) {
         prefs(context).edit().apply {
@@ -691,56 +785,50 @@ object SibionicsRegistry {
         prefs(context).edit().putString(PREF_PROTOCOL_PREFIX + sensorId, mode.name).apply()
     }
 
-    fun loadVariant(context: Context, sensorId: String): SibionicsConstants.Variant =
-        SibionicsConstants.Variant.fromId(
-            prefs(context).getString(PREF_VARIANT_PREFIX + sensorId, null)
-                ?: findRecord(context, sensorId)?.variant?.id,
-        )
+    /**
+     * The type this sensor was set up as. The record written by setup wins over the per-sensor
+     * copy, which older builds rewrote from an authentication guess; a disagreement is that damage
+     * and is healed here, so a sensor that came back as the wrong type after a reconnect returns to
+     * what the user chose.
+     */
+    fun loadVariant(context: Context, sensorId: String): SibionicsConstants.Variant {
+        val record = findRecord(context, sensorId)
+        val cached = variantById(prefs(context).getString(PREF_VARIANT_PREFIX + sensorId, null))
+        val locked = SibionicsVariantLock.lockedVariant(record?.variant, cached)
+        if (record != null && cached != null && cached != locked) {
+            Log.w(
+                SibionicsConstants.TAG,
+                "healing cached variant ${cached.id} back to the recorded ${locked.id} for $sensorId",
+            )
+            saveVariant(context, sensorId, locked)
+            if (!record.sensorId.equals(sensorId, ignoreCase = true)) {
+                saveVariant(context, record.sensorId, locked)
+            }
+        }
+        return locked
+    }
 
     fun saveVariant(context: Context, sensorId: String, variant: SibionicsConstants.Variant) {
         prefs(context).edit().putString(PREF_VARIANT_PREFIX + sensorId, variant.id).apply()
     }
 
-    /**
-     * Key group that last authenticated this sensor. Only an ordering hint for the next
-     * connection — never identity. See [SibionicsVariantAttribution].
-     */
-    fun loadAuthKeyHint(context: Context, sensorId: String): SibionicsConstants.Variant? {
-        val raw = prefs(context).getString(PREF_AUTH_KEY_HINT_PREFIX + sensorId, null)
-            ?.takeIf { it.isNotBlank() }
-            ?: return null
-        return SibionicsConstants.Variant.entries.firstOrNull { it.id == raw }
-    }
-
-    fun saveAuthKeyHint(context: Context, sensorId: String, variant: SibionicsConstants.Variant) {
-        prefs(context).edit().putString(PREF_AUTH_KEY_HINT_PREFIX + sensorId, variant.id).apply()
+    private fun variantById(raw: String?): SibionicsConstants.Variant? {
+        val id = raw?.takeIf { it.isNotBlank() } ?: return null
+        return SibionicsConstants.Variant.entries.firstOrNull { it.id == id }
     }
 
     /**
-     * Persist a variant only after the sensor has accepted that variant's authentication key.
-     * Authentication fallback must never rewrite identity while merely trying candidate keys.
+     * Drop the "key group that last authenticated" hint 1.1.3 recorded. The accept response is
+     * decrypted with the fixed master key and arrives whichever key was sent, so the hint could
+     * pin a sensor to a key its firmware never accepts — authenticating, streaming nothing, and
+     * dropping the link every 30 s. The type decides the key now. See [SibionicsVariantLock].
      */
-    fun confirmAuthenticatedVariant(
-        context: Context,
-        sensorId: String,
-        variant: SibionicsConstants.Variant,
-    ): SensorRecord? {
-        val records = persistedRecords(context).toMutableList()
-        val index = records.indexOfFirst { it.matchesId(sensorId) }
-        val existing = records.getOrNull(index)
-        val updated = existing?.copy(variant = variant)
-        if (index >= 0 && updated != null) records[index] = updated
-
-        val canonicalId = updated?.sensorId ?: SibionicsConstants.canonicalSensorId(sensorId)
-        val editor = prefs(context).edit()
-            .putString(PREF_VARIANT_PREFIX + canonicalId, variant.id)
-        if (updated != null) {
-            editor.putStringSet(PREF_SENSORS, records.map(::encodeRecord).toSet())
-        }
-        editor.apply()
-        ManagedSensorUiSignals.markDeviceListDirty()
-        SensorIdentity.invalidateCaches()
-        return updated
+    fun clearAuthKeyHint(context: Context, sensorId: String) {
+        val prefs = prefs(context)
+        val key = PREF_AUTH_KEY_HINT_PREFIX + sensorId
+        if (!prefs.contains(key)) return
+        Log.i(SibionicsConstants.TAG, "dropping stale auth key hint for $sensorId")
+        prefs.edit().remove(key).apply()
     }
 
     fun loadShortCode(context: Context, sensorId: String): String =
@@ -748,6 +836,13 @@ object SibionicsRegistry {
             ?.takeIf { it.isNotBlank() }
             ?: findRecord(context, sensorId)?.shortCode
             ?: SibionicsConstants.Variant.EU.fallbackShortCode
+
+    internal fun loadProbeCode(context: Context, sensorId: String): String? {
+        // A live callback can retain its BLE/manual alias after setup replaces
+        // that record with a QR identity. Calibration belongs to the current record.
+        val canonicalId = findRecord(context, sensorId)?.sensorId ?: sensorId
+        return prefs(context).getString(PREF_PROBE_CODE_PREFIX + canonicalId, null)
+    }
 
     fun saveShortCode(context: Context, sensorId: String, shortCode: String) {
         if (shortCode.isBlank()) return
@@ -875,9 +970,9 @@ object SibionicsRegistry {
 
         // V120 AI (21) values beginning with P contain the calibration-bearing
         // serial consumed by the validated local decoder. Some labels use an XPT
-        // probe identifier as the entire AI (21) value instead; it does not expose
-        // that P-format token, so retain the native identity window below rather
-        // than deriving calibration data from unrelated characters.
+        // probe identifier as the entire AI (21) value instead. Keep its native
+        // identity window; its calibration is decoded separately from the full
+        // probe code, without substituting a different sensor identity.
         if (useStructuredV120Serial) {
             deriveGs1V120CalibrationSerial(payload)?.let { serial ->
                 // The legacy/native visible identity excludes the serial check
@@ -942,6 +1037,8 @@ object SibionicsRegistry {
 }
 
 object SibionicsManagedSensorIdentityAdapter : tk.glucodata.drivers.ManagedSensorIdentityAdapter {
+    override val uiFamily = tk.glucodata.drivers.ManagedSensorUiFamily.SIBIONICS
+
     private fun hasExplicitPrefix(sensorId: String?): Boolean =
         sensorId?.trim()?.startsWith(SibionicsConstants.MANAGED_PREFIX, ignoreCase = true) == true
 

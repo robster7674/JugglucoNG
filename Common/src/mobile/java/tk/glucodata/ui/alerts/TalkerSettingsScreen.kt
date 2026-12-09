@@ -2,6 +2,15 @@
 
 package tk.glucodata.ui.alerts
 
+import tk.glucodata.ui.SettingsSearchAnchors
+import androidx.compose.material3.TimePickerDefaults
+import tk.glucodata.ui.components.IconButtonTooltip
+import androidx.compose.material3.SelectableDropdownMenuItem
+import androidx.compose.material3.MenuDefaults
+import androidx.compose.material3.DropdownMenuGroup
+import androidx.compose.material3.DropdownMenuPopup
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.ButtonDefaults
 import android.content.Context
 import android.media.AudioAttributes
 import androidx.compose.foundation.layout.Arrangement
@@ -22,20 +31,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.HelpOutline
-import androidx.compose.material.icons.filled.Message
-import androidx.compose.material.icons.filled.MusicNote
-import androidx.compose.material.icons.filled.NotificationsActive
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.RecordVoiceOver
-import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.TouchApp
-import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
@@ -54,8 +49,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TimePicker
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -81,16 +74,22 @@ import java.util.Locale
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.round
+import tk.glucodata.ui.components.IconTile
 import tk.glucodata.MainActivity
 import tk.glucodata.Natives
 import tk.glucodata.R
 import tk.glucodata.SpeakSchedule
 import tk.glucodata.Talker
+import tk.glucodata.VoiceReadings
+import tk.glucodata.ui.components.AppTopBar
 import tk.glucodata.ui.components.CardPosition
 import tk.glucodata.ui.components.SettingsItem
 import tk.glucodata.ui.components.SettingsSwitchItem
 import tk.glucodata.ui.components.cardShape
+import tk.glucodata.ui.components.SliderHeader
+import tk.glucodata.ui.components.SliderHeaderGap
 import tk.glucodata.ui.util.findActivity
+import tk.glucodata.ui.symbols.Symbols
 
 private const val TALKER_SLIDER_MAX = 50000f
 private const val TALKER_SLIDER_CENTER = 25000.0
@@ -129,6 +128,9 @@ fun TalkerSettingsScreen(navController: NavController) {
     var scheduleEnd by remember { mutableStateOf(SpeakSchedule.getEndMinutes(activity)) }
     var showStartPicker by remember { mutableStateOf(false) }
     var showEndPicker by remember { mutableStateOf(false) }
+    var chimeBeforeGlucose by remember { mutableStateOf(Talker.getChimeBeforeGlucose(activity)) }
+    var showOnDashboard by remember { mutableStateOf(VoiceReadings.showOnDashboard(activity)) }
+    var showInNotification by remember { mutableStateOf(VoiceReadings.showInNotification(activity)) }
 
     LaunchedEffect(uiState.separationSeconds) {
         separationText = uiState.separationSeconds.toString()
@@ -224,17 +226,9 @@ fun TalkerSettingsScreen(navController: NavController) {
     Scaffold(
         contentWindowInsets = WindowInsets(0.dp),
         topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.talker)) },
-                navigationIcon = {
-                    IconButton(onClick = { navController.popBackStack() }) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.navigate_back)
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent)
+            AppTopBar(
+                title = stringResource(R.string.talker),
+                onNavigateBack = { navController.popBackStack() },
             )
         }
     ) { padding ->
@@ -257,17 +251,32 @@ fun TalkerSettingsScreen(navController: NavController) {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 SettingsSwitchItem(
                     title = stringResource(R.string.speakglucose),
+                    searchAnchor = SettingsSearchAnchors.forRow(R.string.speakglucose),
                     checked = uiState.speakGlucose,
                     onCheckedChange = { persist(uiState.copy(speakGlucose = it)) },
-                    icon = Icons.Default.VolumeUp,
+                    icon = Symbols.VolumeUpFilled,
                     iconTint = MaterialTheme.colorScheme.primary,
                     position = CardPosition.TOP
+                )
+                SettingsSwitchItem(
+                    title = stringResource(R.string.voice_chime_title),
+                    subtitle = stringResource(R.string.voice_chime_desc),
+                    checked = chimeBeforeGlucose,
+                    onCheckedChange = {
+                        chimeBeforeGlucose = it
+                        Talker.setChimeBeforeGlucose(activity, it)
+                    },
+                    icon = Symbols.DoorbellFilled,
+                    iconTint = MaterialTheme.colorScheme.tertiary,
+                    position = CardPosition.MIDDLE,
+                    enabled = uiState.speakGlucose,
+                    searchAnchor = SettingsSearchAnchors.VOICE_CHIME
                 )
 //                SettingsSwitchItem(
 //                    title = stringResource(R.string.talk_touch),
 //                    checked = uiState.talkTouch,
 //                    onCheckedChange = { persist(uiState.copy(talkTouch = it)) },
-//                    icon = Icons.Default.TouchApp,
+//                    icon = Symbols.TouchAppFilled,
 //                    iconTint = MaterialTheme.colorScheme.secondary,
 //                    position = CardPosition.MIDDLE
 //                )
@@ -275,15 +284,16 @@ fun TalkerSettingsScreen(navController: NavController) {
 //                    title = stringResource(R.string.speakmessages),
 //                    checked = uiState.speakMessages,
 //                    onCheckedChange = { persist(uiState.copy(speakMessages = it)) },
-//                    icon = Icons.Default.Message,
+//                    icon = Symbols.MessageFilled,
 //                    iconTint = MaterialTheme.colorScheme.tertiary,
 //                    position = CardPosition.MIDDLE
 //                )
                 SettingsSwitchItem(
                     title = stringResource(R.string.speakalarms),
+                    searchAnchor = SettingsSearchAnchors.forRow(R.string.speakalarms),
                     checked = uiState.speakAlarms,
                     onCheckedChange = { persist(uiState.copy(speakAlarms = it)) },
-                    icon = Icons.Default.NotificationsActive,
+                    icon = Symbols.NotificationsActiveFilled,
                     iconTint = MaterialTheme.colorScheme.error,
                     position = CardPosition.BOTTOM
                 )
@@ -293,7 +303,7 @@ fun TalkerSettingsScreen(navController: NavController) {
 //                DropdownSettingsCard(
 //                    title = stringResource(R.string.profile).trim(),
 //                    value = profileLabel,
-//                    icon = Icons.Default.Tune,
+//                    icon = Symbols.TuneFilled,
 //                    iconTint = MaterialTheme.colorScheme.primary,
 //                    position = CardPosition.TOP,
 //                    expanded = profileMenuExpanded,
@@ -315,7 +325,7 @@ fun TalkerSettingsScreen(navController: NavController) {
                 DropdownSettingsCard(
                     title = stringResource(R.string.talker),
                     value = selectedVoiceLabel,
-                    icon = Icons.Default.RecordVoiceOver,
+                    icon = Symbols.RecordVoiceOverFilled,
                     iconTint = MaterialTheme.colorScheme.secondary,
                     position = CardPosition.TOP,
                     enabled = voiceNames.isNotEmpty(),
@@ -324,22 +334,27 @@ fun TalkerSettingsScreen(navController: NavController) {
                 ) {
                     voiceNames.forEachIndexed { index, label ->
                         val isPreviewing = previewingVoiceIndex == index
-                        DropdownMenuItem(
+                        SelectableDropdownMenuItem(
+                            selected = index == uiState.selectedVoiceIndex,
+                            shapes = MenuDefaults.itemShape(index, voiceNames.size),
                             text = { Text(label) },
-                            trailingIcon = {
-                                IconButton(onClick = {
-                                    if (isPreviewing) {
-                                        Talker.stopPreview()
-                                        previewingVoiceIndex = -1
-                                    } else {
-                                        previewingVoiceIndex = index
-                                        Talker.previewVoice(index)
+                            trailingContent = {
+                                IconButtonTooltip(if (isPreviewing) stringResource(R.string.stop) else stringResource(R.string.preview)) {
+                                    IconButton(onClick = {
+                                        if (isPreviewing) {
+                                            Talker.stopPreview()
+                                            previewingVoiceIndex = -1
+                                        } else {
+                                            previewingVoiceIndex = index
+                                            Talker.previewVoice(index)
+                                        }
+                                    },
+                                    shapes = IconButtonDefaults.shapes()) {
+                                        Icon(
+                                            if (isPreviewing) Symbols.PauseFilled else Symbols.PlayArrowFilled,
+                                            contentDescription = if (isPreviewing) stringResource(R.string.stop) else stringResource(R.string.preview)
+                                        )
                                     }
-                                }) {
-                                    Icon(
-                                        if (isPreviewing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                        contentDescription = null
-                                    )
                                 }
                             },
                             onClick = {
@@ -351,10 +366,11 @@ fun TalkerSettingsScreen(navController: NavController) {
                 }
 
                 SettingsSwitchItem(
-                    title = "Media",
+                    title = stringResource(R.string.talker_media_sound),
+                    searchAnchor = SettingsSearchAnchors.forRow(R.string.talker_media_sound),
                     checked = uiState.mediaSound,
                     onCheckedChange = { persist(uiState.copy(mediaSound = it, overrideSilent = false)) },
-                    icon = Icons.Default.MusicNote,
+                    icon = Symbols.MusicNoteFilled,
                     iconTint = MaterialTheme.colorScheme.tertiary,
                     position = CardPosition.MIDDLE
                 )
@@ -363,9 +379,10 @@ fun TalkerSettingsScreen(navController: NavController) {
                     subtitle = stringResource(R.string.override_silent_mode_desc),
                     checked = uiState.overrideSilent,
                     onCheckedChange = { persist(uiState.copy(overrideSilent = it, mediaSound = false)) },
-                    icon = Icons.Default.NotificationsActive,
+                    icon = Symbols.NotificationsActiveFilled,
                     iconTint = MaterialTheme.colorScheme.error,
-                    position = CardPosition.BOTTOM
+                    position = CardPosition.BOTTOM,
+                    searchAnchor = SettingsSearchAnchors.VOICE_OVERRIDE_SILENT
                 )
             }
 
@@ -373,7 +390,7 @@ fun TalkerSettingsScreen(navController: NavController) {
                 NumericInputCard(
                     title = stringResource(R.string.secondsbetween),
                     value = separationText,
-                    icon = Icons.Default.Schedule,
+                    icon = Symbols.ScheduleFilled,
                     iconTint = MaterialTheme.colorScheme.primary,
                     position = CardPosition.TOP,
                     onValueChange = { input ->
@@ -398,7 +415,7 @@ fun TalkerSettingsScreen(navController: NavController) {
                     title = stringResource(R.string.speed),
                     valueLabel = formatTalkerRatio(uiState.speed),
                     sliderValue = talkerRatioToSliderProgress(uiState.speed),
-                    icon = Icons.Default.GraphicEq,
+                    icon = Symbols.GraphicEqFilled,
                     iconTint = MaterialTheme.colorScheme.secondary,
                     position = CardPosition.MIDDLE,
                     onValueChange = { uiState = uiState.copy(speed = talkerSliderProgressToRatio(it)) },
@@ -409,7 +426,7 @@ fun TalkerSettingsScreen(navController: NavController) {
                     title = stringResource(R.string.pitch),
                     valueLabel = formatTalkerRatio(uiState.pitch),
                     sliderValue = talkerRatioToSliderProgress(uiState.pitch),
-                    icon = Icons.Default.Tune,
+                    icon = Symbols.TuneFilled,
                     iconTint = MaterialTheme.colorScheme.tertiary,
                     position = CardPosition.BOTTOM,
                     onValueChange = { uiState = uiState.copy(pitch = talkerSliderProgressToRatio(it)) },
@@ -426,7 +443,7 @@ fun TalkerSettingsScreen(navController: NavController) {
 //                    onClick = { tk.glucodata.help.help(R.string.talkhelp, activity) },
 //                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
 //                ) {
-//                    Icon(Icons.Default.HelpOutline, contentDescription = null)
+//                    Icon(Symbols.Help, contentDescription = null)
 //                    Spacer(Modifier.size(8.dp))
 //                    Text(stringResource(R.string.helpname))
 //                }
@@ -437,7 +454,7 @@ fun TalkerSettingsScreen(navController: NavController) {
 //                    },
 //                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
 //                ) {
-//                    Icon(Icons.Default.Schedule, contentDescription = null)
+//                    Icon(Symbols.ScheduleFilled, contentDescription = null)
 //                    Spacer(Modifier.size(8.dp))
 //                    Text(stringResource(R.string.schedules))
 //                }
@@ -452,16 +469,16 @@ fun TalkerSettingsScreen(navController: NavController) {
                         scheduleEnabled = it
                         SpeakSchedule.setEnabled(activity, it)
                     },
-                    icon = Icons.Default.Schedule,
+                    icon = Symbols.ScheduleFilled,
                     iconTint = MaterialTheme.colorScheme.primary,
-                    position = if (scheduleEnabled) CardPosition.TOP else CardPosition.SINGLE
+                    position = if (scheduleEnabled) CardPosition.TOP else CardPosition.SINGLE,
+                    searchAnchor = SettingsSearchAnchors.VOICE_SCHEDULE
                 )
                 if (scheduleEnabled) {
                     SettingsItem(
                         title = stringResource(R.string.voice_schedule_from),
                         subtitle = SpeakSchedule.formatMinutes(scheduleStart),
-                        showArrow = true,
-                        icon = Icons.Default.Schedule,
+                        icon = Symbols.ScheduleFilled,
                         iconTint = MaterialTheme.colorScheme.secondary,
                         position = CardPosition.MIDDLE,
                         onClick = { showStartPicker = true }
@@ -469,13 +486,42 @@ fun TalkerSettingsScreen(navController: NavController) {
                     SettingsItem(
                         title = stringResource(R.string.voice_schedule_until),
                         subtitle = SpeakSchedule.formatMinutes(scheduleEnd),
-                        showArrow = true,
-                        icon = Icons.Default.Schedule,
+                        icon = Symbols.ScheduleFilled,
                         iconTint = MaterialTheme.colorScheme.tertiary,
                         position = CardPosition.BOTTOM,
                         onClick = { showEndPicker = true }
                     )
                 }
+            }
+
+            // Where the one-tap on/off switch shows (#840); each can be turned off on its own.
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                SettingsSwitchItem(
+                    title = stringResource(R.string.voice_quick_dashboard),
+                    searchAnchor = SettingsSearchAnchors.forRow(R.string.voice_quick_dashboard),
+                    subtitle = stringResource(R.string.voice_quick_dashboard_desc),
+                    checked = showOnDashboard,
+                    onCheckedChange = {
+                        showOnDashboard = it
+                        VoiceReadings.setShowOnDashboard(activity, it)
+                    },
+                    icon = Symbols.SpaceDashboardFilled,
+                    iconTint = MaterialTheme.colorScheme.secondary,
+                    position = CardPosition.TOP
+                )
+                SettingsSwitchItem(
+                    title = stringResource(R.string.voice_quick_notification),
+                    searchAnchor = SettingsSearchAnchors.forRow(R.string.voice_quick_notification),
+                    subtitle = stringResource(R.string.voice_quick_notification_desc),
+                    checked = showInNotification,
+                    onCheckedChange = {
+                        showInNotification = it
+                        VoiceReadings.setShowInNotification(activity, it)
+                    },
+                    icon = Symbols.NotificationsFilled,
+                    iconTint = MaterialTheme.colorScheme.secondary,
+                    position = CardPosition.BOTTOM
+                )
             }
 
             FilledTonalButton(
@@ -484,9 +530,10 @@ fun TalkerSettingsScreen(navController: NavController) {
                     Talker.testCurrentValue(activity)
                 },
                 modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp)
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+                shapes = ButtonDefaults.shapes()
             ) {
-                Icon(Icons.Default.PlayArrow, contentDescription = null)
+                Icon(Symbols.PlayArrowFilled, contentDescription = null)
                 Spacer(Modifier.size(8.dp))
                 Text(stringResource(R.string.test))
             }
@@ -512,8 +559,8 @@ private fun TalkerSummaryCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -526,21 +573,19 @@ private fun TalkerSummaryCard(
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
-                            Icons.Default.RecordVoiceOver,
+                            Symbols.RecordVoiceOverFilled,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.secondary
                         )
                     }
                 }
 
-                Spacer(Modifier.size(14.dp))
+                Spacer(Modifier.size(12.dp))
 
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = stringResource(R.string.talker),
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                        style = MaterialTheme.typography.titleLargeEmphasized,)
                     Text(
                         text = headline,
                         style = MaterialTheme.typography.bodyMedium,
@@ -598,17 +643,18 @@ private fun DropdownSettingsCard(
         SettingsItem(
             title = title,
             subtitle = value,
-            showArrow = enabled,
             onClick = if (enabled) ({ onExpandedChange(true) }) else null,
             icon = icon,
             iconTint = iconTint,
             position = position
         )
-        DropdownMenu(
+        DropdownMenuPopup(
             expanded = expanded,
             onDismissRequest = { onExpandedChange(false) }
         ) {
-            content()
+            DropdownMenuGroup(shapes = MenuDefaults.groupShape(0, 1)) {
+                content()
+            }
         }
     }
 }
@@ -634,21 +680,13 @@ private fun NumericInputCard(
                 .padding(horizontal = 16.dp, vertical = 16.dp),
             verticalAlignment = Alignment.Top
         ) {
-            Surface(
-                modifier = Modifier.size(40.dp),
-                shape = MaterialTheme.shapes.medium,
-                color = iconTint.copy(alpha = 0.12f)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(icon, contentDescription = null, tint = iconTint)
-                }
-            }
+            IconTile(icon = icon, tint = iconTint)
 
             Spacer(Modifier.size(12.dp))
 
             Column(modifier = Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = value,
                     onValueChange = onValueChange,
@@ -687,29 +725,18 @@ private fun SliderCard(
                 .padding(horizontal = 16.dp, vertical = 16.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    modifier = Modifier.size(40.dp),
-                    shape = MaterialTheme.shapes.medium,
-                    color = iconTint.copy(alpha = 0.12f)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(icon, contentDescription = null, tint = iconTint)
-                    }
-                }
+                IconTile(icon = icon, tint = iconTint)
 
                 Spacer(Modifier.size(12.dp))
 
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(title, style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        valueLabel,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                SliderHeader(
+                    label = title,
+                    value = valueLabel,
+                    modifier = Modifier.weight(1f)
+                )
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(SliderHeaderGap))
             Slider(
                 value = sliderValue,
                 onValueChange = onValueChange,
@@ -776,15 +803,15 @@ private fun ScheduleTimePickerDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         confirmButton = {
-            TextButton(onClick = { onConfirm(state.hour, state.minute) }) {
+            TextButton(onClick = { onConfirm(state.hour, state.minute) }, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
                 Text(stringResource(android.R.string.ok))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes(), contentPadding = ButtonDefaults.TextButtonContentPadding) {
                 Text(stringResource(android.R.string.cancel))
             }
         },
-        text = { TimePicker(state = state) }
+        text = { TimePicker(state = state, shapes = TimePickerDefaults.shapes(), colors = TimePickerDefaults.colors()) }
     )
 }

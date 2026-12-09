@@ -10,10 +10,12 @@ object CurrentDisplaySource {
     private const val MATCH_WINDOW_MS = 60 * 1000L
     private const val MGDL_PER_MMOLL = 18.0182f
 
-    private data class SmoothingMode(
+    internal data class SmoothingMode(
         val smoothAllData: Boolean,
         val smoothingMinutes: Int,
-        val collapseChunks: Boolean
+        val collapseChunks: Boolean,
+        /** Estimate with [CausalGlucoseFilter] instead of the averaging window. */
+        val causal: Boolean = false
     )
 
     data class Snapshot(
@@ -39,20 +41,31 @@ object CurrentDisplaySource {
         val fullFormatted: String get() = displayValues.fullFormatted
     }
 
+    /** A resolved value and the history used to produce it, captured in one load. */
+    data class ResolvedReading(
+        val snapshot: Snapshot,
+        val points: List<GlucosePoint>,
+        /** Input history before this resolution's live augmentation and display smoothing. */
+        val measuredPoints: List<GlucosePoint> = emptyList()
+    )
+
     @JvmStatic
     @JvmOverloads
     fun resolveCurrent(
         maxAgeMillis: Long = Notify.glucosetimeout,
         preferredSensorId: String? = null,
         historyWindowMs: Long = DEFAULT_HISTORY_WINDOW_MS
-    ): Snapshot? {
-        return resolveCurrentInternal(
-            maxAgeMillis = maxAgeMillis,
-            preferredSensorId = preferredSensorId,
-            historyWindowMs = historyWindowMs,
-            smoothingMode = localSmoothingMode()
-        )
-    }
+    ): Snapshot? = resolveCurrentReading(maxAgeMillis, preferredSensorId, historyWindowMs)?.snapshot
+
+    @JvmStatic
+    @JvmOverloads
+    fun resolveCurrentReading(
+        maxAgeMillis: Long = Notify.glucosetimeout,
+        preferredSensorId: String? = null,
+        historyWindowMs: Long = DEFAULT_HISTORY_WINDOW_MS
+    ): ResolvedReading? = resolveCurrentInternal(
+        maxAgeMillis, preferredSensorId, historyWindowMs, localSmoothingMode()
+    )
 
     @JvmStatic
     @JvmOverloads
@@ -65,75 +78,95 @@ object CurrentDisplaySource {
             maxAgeMillis = maxAgeMillis,
             preferredSensorId = preferredSensorId,
             historyWindowMs = historyWindowMs,
-            smoothingMode = exchangeSmoothingMode()
-        )
+            smoothingMode = exchangeSmoothingMode(),
+            preferIncomingSample = true
+        )?.snapshot
     }
+
+    @JvmStatic
+    fun resolveExchangeReading(preferredSensorId: String?): ResolvedReading? =
+        resolveCurrentInternal(
+            Notify.glucosetimeout, preferredSensorId, DEFAULT_HISTORY_WINDOW_MS,
+            exchangeSmoothingMode(), preferIncomingSample = true
+        )
+
+    /** No smoothing of any kind: what the sensor reported, for anchoring a calibration. */
+    internal val MEASURED = SmoothingMode(smoothAllData = false, smoothingMinutes = 0, collapseChunks = false)
+
+    /**
+     * The history a live resolution loads. Causal estimation is defined over [CausalGlucoseFilter.WINDOW_MS],
+     * so loading less would make the live estimate a function of a shorter window than the backfill's.
+     */
+    internal fun liveHistoryWindowMs(requestedMs: Long, causal: Boolean): Long =
+        if (causal) requestedMs.coerceAtLeast(CausalGlucoseFilter.WINDOW_MS) else requestedMs
+
+    /** Whether [points] holds a reading no older than [maxAgeMs] at [nowMs]. */
+    internal fun hasReadingWithin(points: List<GlucosePoint>, nowMs: Long, maxAgeMs: Long): Boolean =
+        points.any { nowMs - it.timestamp <= maxAgeMs }
+
+    /**
+     * The current reading as measured. A fingerstick is paired with this, never with a smoothed
+     * or filtered estimate: anchoring a calibration to an estimate bakes the estimator's error
+     * into every later value.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun resolveCurrentMeasured(
+        maxAgeMillis: Long = Notify.glucosetimeout,
+        preferredSensorId: String? = null,
+    ): Snapshot? = resolveCurrentInternal(
+        maxAgeMillis = maxAgeMillis,
+        preferredSensorId = preferredSensorId,
+        historyWindowMs = DEFAULT_HISTORY_WINDOW_MS,
+        smoothingMode = MEASURED
+    )?.snapshot
 
     private fun resolveCurrentInternal(
         maxAgeMillis: Long,
         preferredSensorId: String?,
         historyWindowMs: Long,
-        smoothingMode: SmoothingMode
-    ): Snapshot? {
+        smoothingMode: SmoothingMode,
+        preferIncomingSample: Boolean = false
+    ): ResolvedReading? {
         val resolvedSensorId = preferredSensorId ?: SensorIdentity.resolveMainSensor()
+        // History below would otherwise hand the removed sensor's last reading to every surface
+        // as current. A watch can show the phone's readings without a native sensor.
+        if (resolvedSensorId == null && !Applic.isWearable) return null
         val current = CurrentGlucoseSource.getFresh(maxAgeMillis, resolvedSensorId)
         val isMmol = Applic.unit == 1
         val now = System.currentTimeMillis()
-        val liveHistoryWindowMs = historyWindowMs.coerceAtLeast(LIVE_CONTEXT_WINDOW_MS)
+        val liveHistoryWindowMs = liveHistoryWindowMs(
+            historyWindowMs.coerceAtLeast(LIVE_CONTEXT_WINDOW_MS),
+            smoothingMode.causal
+        )
         val historyStart = when {
             current != null && current.timeMillis > 0L -> (current.timeMillis - liveHistoryWindowMs).coerceAtLeast(0L)
-            else -> now - historyWindowMs
+            // With no live cache the newest history row can lag the wall clock. Supply
+            // enough history for a full trend window anchored at that row, as below.
+            preferIncomingSample -> now - 2 * liveHistoryWindowMs
+            else -> now - liveHistoryWindowMs
         }
         val recentPoints = try {
             NotificationHistorySource.getDisplayHistory(historyStart, isMmol, resolvedSensorId)
         } catch (_: Throwable) {
             emptyList()
         }
+        // The causal filter loads a longer window than the caller asked for. With no live sample,
+        // a point only that longer window reaches must not become the current value; within
+        // [historyWindowMs] the last reading is shown as before, whatever the smoothing.
+        if (current == null && !hasReadingWithin(recentPoints, now, historyWindowMs)) return null
         val viewMode = resolveSensorViewMode(resolvedSensorId)
-        val processedPoints = prepareRecentPointsForCurrent(
-            recentPoints = recentPoints,
+        return resolveReading(
             current = current,
+            recentPoints = recentPoints,
             historyStart = historyStart,
             viewMode = viewMode,
-            smoothAllData = smoothingMode.smoothAllData,
-            smoothingMinutes = smoothingMode.smoothingMinutes,
-            collapseChunks = smoothingMode.collapseChunks
-        )
-        val initialSnapshot = resolveFromLive(
-            liveValueText = current?.valueText,
-            liveNumericValue = current?.numericValue ?: Float.NaN,
-            liveCalibratedValue = current?.calibratedNumericValue ?: Float.NaN,
-            rate = current?.rate ?: Float.NaN,
-            targetTimeMillis = if (smoothingMode.collapseChunks) {
-                processedPoints.lastOrNull()?.timestamp ?: current?.timeMillis ?: 0L
-            } else {
-                current?.timeMillis ?: processedPoints.lastOrNull()?.timestamp ?: 0L
-            },
-            sensorId = resolvedSensorId,
-            sensorGen = current?.sensorGen ?: 0,
-            index = current?.index ?: 0,
-            source = current?.source ?: if (processedPoints.isNotEmpty()) "history" else "none",
-            recentPoints = processedPoints,
-            viewMode = viewMode,
-            isMmol = isMmol
-        )
-        if (initialSnapshot == null) {
-            return null
-        }
-        val trendPoints = DisplayTrendSource.augmentHistory(
-            historyPoints = processedPoints,
-            current = initialSnapshot,
-            activeSensorSerial = resolvedSensorId,
-            startTimeMs = historyStart
-        )
-        val canonicalRate = DisplayTrendSource.resolveArrowRate(
-            recentPoints = trendPoints,
-            current = initialSnapshot,
-            viewMode = viewMode,
             isMmol = isMmol,
-            fallbackRate = current?.rate ?: Float.NaN
+            smoothingMode = smoothingMode,
+            sensorId = resolvedSensorId,
+            preferIncomingSample = preferIncomingSample,
+            preserveSameMinuteRaw = preferIncomingSample
         )
-        return initialSnapshot.copy(rate = canonicalRate)
     }
 
     @JvmStatic
@@ -147,66 +180,163 @@ object CurrentDisplaySource {
         index: Int = 0,
         source: String = "incoming",
         historyWindowMs: Long = DEFAULT_HISTORY_WINDOW_MS
+    ): Snapshot? = resolveIncomingReading(
+        reading = LiveReadingLanes.stock(liveNumericValue, Float.NaN),
+        rate = rate,
+        targetTimeMillis = targetTimeMillis,
+        preferredSensorId = preferredSensorId,
+        sensorGen = sensorGen,
+        index = index,
+        source = source,
+        historyWindowMs = historyWindowMs
+    )
+
+    /**
+     * A reading that has not necessarily reached history yet, resolved exactly as
+     * [resolveCurrent] would resolve it once it is the current one. The two used
+     * to be separate copies, and the alert engine switches between them from one
+     * tick to the next: any difference fires an alert and clears it again.
+     * [preferIncomingSample] prevents a neighboring history timestamp from replacing
+     * a known live sample while its storage write is pending. Earlier samples still
+     * participate in configured smoothing and trend estimation, but chunk collapsing
+     * cannot remove the incoming sample from live publication.
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun resolveIncomingReading(
+        reading: LiveReadingLanes,
+        rate: Float,
+        targetTimeMillis: Long,
+        preferredSensorId: String? = null,
+        sensorGen: Int = 0,
+        index: Int = 0,
+        source: String = "incoming",
+        historyWindowMs: Long = DEFAULT_HISTORY_WINDOW_MS,
+        preferIncomingSample: Boolean = false
     ): Snapshot? {
-        if (!liveNumericValue.isFinite() || liveNumericValue <= 0.1f || targetTimeMillis <= 0L) {
+        if (!reading.hasValue || targetTimeMillis <= 0L) {
             return null
         }
         val resolvedSensorId = preferredSensorId ?: SensorIdentity.resolveMainSensor()
         val isMmol = Applic.unit == 1
-        val smoothingMinutes = DataSmoothing.getMinutes(Applic.app)
-        val smoothAllData = DataSmoothing.shouldSmoothLocalData(Applic.app)
-        val collapseChunks = smoothAllData && DataSmoothing.collapseChunks(Applic.app)
-        val liveHistoryWindowMs = historyWindowMs.coerceAtLeast(LIVE_CONTEXT_WINDOW_MS)
+        val smoothingMode = localSmoothingMode()
+        val liveHistoryWindowMs = liveHistoryWindowMs(
+            historyWindowMs.coerceAtLeast(LIVE_CONTEXT_WINDOW_MS),
+            smoothingMode.causal
+        )
         val historyStart = (targetTimeMillis - liveHistoryWindowMs).coerceAtLeast(0L)
         val recentPoints = try {
             NotificationHistorySource.getDisplayHistory(historyStart, isMmol, resolvedSensorId)
         } catch (_: Throwable) {
             emptyList()
         }
-        val viewMode = resolveSensorViewMode(resolvedSensorId)
-        val current = CurrentGlucoseSource.Snapshot(
+        val current = CurrentGlucoseSource.Snapshot.of(
+            reading = reading,
             timeMillis = targetTimeMillis,
             valueText = "",
-            numericValue = liveNumericValue,
-            rawNumericValue = Float.NaN,
-            calibratedNumericValue = Float.NaN,
             rate = rate,
             sensorId = resolvedSensorId,
             sensorGen = sensorGen,
             index = index,
             source = source
         )
-        val processedPoints = prepareRecentPointsForCurrent(
-            recentPoints = recentPoints,
+        return resolveSnapshot(
             current = current,
+            recentPoints = recentPoints,
+            historyStart = historyStart,
+            viewMode = resolveSensorViewMode(resolvedSensorId),
+            isMmol = isMmol,
+            smoothingMode = smoothingMode,
+            sensorId = resolvedSensorId,
+            preferIncomingSample = preferIncomingSample
+        )
+    }
+
+    /** The part of both resolutions that touches no storage. */
+    internal fun resolveSnapshot(
+        current: CurrentGlucoseSource.Snapshot?,
+        recentPoints: List<GlucosePoint>,
+        historyStart: Long,
+        viewMode: Int,
+        isMmol: Boolean,
+        smoothingMode: SmoothingMode,
+        sensorId: String?,
+        preferIncomingSample: Boolean = false,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Snapshot? = resolveReading(
+        current, recentPoints, historyStart, viewMode, isMmol, smoothingMode,
+        sensorId, preferIncomingSample, nowMillis
+    )?.snapshot
+
+    internal fun resolveReading(
+        current: CurrentGlucoseSource.Snapshot?,
+        recentPoints: List<GlucosePoint>,
+        historyStart: Long,
+        viewMode: Int,
+        isMmol: Boolean,
+        smoothingMode: SmoothingMode,
+        sensorId: String?,
+        preferIncomingSample: Boolean = false,
+        nowMillis: Long = System.currentTimeMillis(),
+        preserveSameMinuteRaw: Boolean = false
+    ): ResolvedReading? {
+        // Native current caches can omit Raw although that same measurement is already
+        // in history under its minute-aligned timestamp. Enrich only that minute; an
+        // older minute is a different reading and cannot supply the outgoing Raw lane.
+        val rawHistory = if (preserveSameMinuteRaw && current != null &&
+            !GlucoseValuePlausibility.isPlausibleDisplayValue(current.rawNumericValue, isMmol)
+        ) recentPoints.lastOrNull {
+            it.timestamp <= current.timeMillis &&
+                it.timestamp / 60_000L == current.timeMillis / 60_000L &&
+                (it.sensorSerial == null || SensorIdentity.matches(it.sensorSerial, sensorId)) &&
+                GlucoseValuePlausibility.isPlausibleDisplayValue(it.rawValue, isMmol)
+        } else null
+        val live = if (rawHistory != null) current?.copy(rawNumericValue = rawHistory.rawValue) else current
+        // The enriched live point replaces its minute-aligned source; counting both
+        // would give one sensor measurement two votes in the fit.
+        val history = if (rawHistory != null) recentPoints.filterNot { it === rawHistory } else recentPoints
+        val processedPoints = prepareRecentPointsForCurrent(
+            recentPoints = if (preferIncomingSample && live != null) {
+                history.filter { it.timestamp <= live.timeMillis }
+            } else history,
+            current = live,
             historyStart = historyStart,
             viewMode = viewMode,
-            smoothAllData = smoothAllData,
-            smoothingMinutes = smoothingMinutes,
-            collapseChunks = collapseChunks
+            smoothAllData = smoothingMode.smoothAllData,
+            smoothingMinutes = smoothingMode.smoothingMinutes,
+            collapseChunks = smoothingMode.collapseChunks,
+            nowMillis = nowMillis,
+            preferIncomingSample = preferIncomingSample,
+            causal = smoothingMode.causal,
+            mgdlPerUnit = if (isMmol) MGDL_PER_MMOLL else 1f
+        )
+        val targetTime = exchangeTargetTimeMillis(
+            collapseChunks = smoothingMode.collapseChunks && !preferIncomingSample,
+            processedPoints = processedPoints,
+            liveTimeMillis = live?.timeMillis
         )
         val initialSnapshot = resolveFromLive(
-            liveValueText = null,
-            liveNumericValue = liveNumericValue,
-            liveCalibratedValue = Float.NaN,
-            rate = rate,
-            targetTimeMillis = if (collapseChunks) {
-                processedPoints.lastOrNull()?.timestamp ?: targetTimeMillis
-            } else {
-                targetTimeMillis
-            },
-            sensorId = resolvedSensorId,
-            sensorGen = sensorGen,
-            index = index,
-            source = source,
-            recentPoints = processedPoints,
+            liveValueText = live?.valueText,
+            liveNumericValue = live?.let { liveLaneValue(it, viewMode) } ?: Float.NaN,
+            liveCalibratedValue = live?.calibratedNumericValue ?: Float.NaN,
+            rate = live?.rate ?: Float.NaN,
+            targetTimeMillis = targetTime,
+            sensorId = sensorId,
+            sensorGen = live?.sensorGen ?: 0,
+            index = live?.index ?: 0,
+            source = live?.source ?: if (processedPoints.isNotEmpty()) "history" else "none",
+            // A known live sample must not borrow a neighboring minute's glucose
+            // (or its raw lane). Keep the full series for smoothing and trends.
+            recentPoints = if (preferIncomingSample) {
+                processedPoints.filter { it.timestamp == targetTime }
+            } else processedPoints,
             viewMode = viewMode,
             isMmol = isMmol
         ) ?: return null
         val trendPoints = DisplayTrendSource.augmentHistory(
             historyPoints = processedPoints,
             current = initialSnapshot,
-            activeSensorSerial = resolvedSensorId,
+            activeSensorSerial = sensorId,
             startTimeMs = historyStart
         )
         val canonicalRate = DisplayTrendSource.resolveArrowRate(
@@ -214,9 +344,32 @@ object CurrentDisplaySource {
             current = initialSnapshot,
             viewMode = viewMode,
             isMmol = isMmol,
-            fallbackRate = rate
+            fallbackRate = live?.rate ?: Float.NaN
         )
-        return initialSnapshot.copy(rate = canonicalRate)
+        return ResolvedReading(initialSnapshot.copy(rate = canonicalRate), processedPoints, recentPoints)
+    }
+
+    /** The live value for the lane this view mode shows first. */
+    private fun liveLaneValue(current: CurrentGlucoseSource.Snapshot, viewMode: Int): Float {
+        val auto = current.numericValue.takeIf { it.isFinite() && it > 0.1f }
+        val raw = current.rawNumericValue.takeIf { it.isFinite() && it > 0.1f }
+        return (if (isRawPrimary(viewMode)) raw ?: auto else auto ?: raw) ?: Float.NaN
+    }
+
+    /**
+     * The timestamp a snapshot is resolved for. With collapse on, the series has been cut
+     * down to the last point of each *completed* bucket, so the newest surviving point is up
+     * to one interval behind the live reading and the snapshot carries that point's time.
+     * With it off the live reading's own time wins.
+     */
+    internal fun exchangeTargetTimeMillis(
+        collapseChunks: Boolean,
+        processedPoints: List<GlucosePoint>,
+        liveTimeMillis: Long?
+    ): Long = if (collapseChunks) {
+        processedPoints.lastOrNull()?.timestamp ?: liveTimeMillis ?: 0L
+    } else {
+        liveTimeMillis ?: processedPoints.lastOrNull()?.timestamp ?: 0L
     }
 
     internal fun prepareRecentPointsForCurrent(
@@ -226,39 +379,101 @@ object CurrentDisplaySource {
         viewMode: Int,
         smoothAllData: Boolean,
         smoothingMinutes: Int,
-        collapseChunks: Boolean
+        collapseChunks: Boolean,
+        nowMillis: Long = System.currentTimeMillis(),
+        preferIncomingSample: Boolean = false,
+        causal: Boolean = false,
+        mgdlPerUnit: Float = 1f
     ): List<GlucosePoint> {
-        val pointsWithCurrent = mergeLivePoint(recentPoints, current, historyStart, viewMode)
-        return if (smoothAllData) {
-            DataSmoothing.smoothNativePoints(
+        val pointsWithCurrent = mergeLivePoint(recentPoints, current, historyStart, viewMode, preferIncomingSample)
+        val smoothed = when {
+            !smoothAllData -> pointsWithCurrent
+            causal -> DataSmoothing.smoothNativePointsCausal(
                 pointsWithCurrent,
                 smoothingMinutes,
-                collapseChunks
+                false,
+                mgdlPerUnit,
+                nowMillis
             )
+            else -> DataSmoothing.smoothNativePoints(
+                pointsWithCurrent,
+                smoothingMinutes,
+                0,
+                nowMillis
+            )
+        }
+        // Chunk collapsing is presentation thinning, smoothed or not. A known incoming
+        // sample must remain available at its own timestamp for live publication.
+        val collapseMinutes = if (collapseChunks && !preferIncomingSample) {
+            DataSmoothing.collapseIntervalMinutes(smoothingMinutes)
         } else {
-            pointsWithCurrent
+            0
+        }
+        return if (collapseMinutes > 0) {
+            DataSmoothing.collapsePointsForDisplay(smoothed, collapseMinutes, nowMillis)
+        } else {
+            smoothed
         }
     }
 
     private fun localSmoothingMode(): SmoothingMode {
-        val smoothingMinutes = DataSmoothing.getMinutes(Applic.app)
-        val smoothAllData = DataSmoothing.shouldSmoothLocalData(Applic.app)
-        return SmoothingMode(
-            smoothAllData = smoothAllData,
-            smoothingMinutes = smoothingMinutes,
-            collapseChunks = smoothAllData && DataSmoothing.collapseChunks(Applic.app)
+        val context = Applic.app
+        return localSmoothingMode(
+            smoothingMinutes = DataSmoothing.getMinutes(context),
+            targets = DataSmoothing.targets(context),
+            causal = DataSmoothing.useCausalFilter(context)
         )
     }
 
+    internal fun localSmoothingMode(
+        smoothingMinutes: Int,
+        targets: DataSmoothing.Targets,
+        causal: Boolean = false
+    ): SmoothingMode = SmoothingMode(
+        smoothAllData = DataSmoothing.localSmoothingMinutes(smoothingMinutes, targets) > 0,
+        smoothingMinutes = smoothingMinutes,
+        collapseChunks = DataSmoothing.localCollapseMinutes(smoothingMinutes, targets) > 0,
+        causal = causal
+    )
+
     private fun exchangeSmoothingMode(): SmoothingMode {
-        val smoothingMinutes = DataSmoothing.getMinutes(Applic.app)
-        val smoothExchangeData = DataSmoothing.shouldSmoothExchangeOutputs(Applic.app)
-        return SmoothingMode(
-            smoothAllData = smoothExchangeData,
-            smoothingMinutes = smoothingMinutes,
-            collapseChunks = smoothExchangeData && DataSmoothing.collapseChunks(Applic.app)
+        val context = Applic.app
+        return exchangeSmoothingMode(
+            smoothingMinutes = DataSmoothing.getMinutes(context),
+            targets = DataSmoothing.targets(context),
+            causal = DataSmoothing.useCausalFilter(context)
         )
     }
+
+    /**
+     * An exchange snapshot is smoothed per the exchange settings but never collapsed: it is the
+     * newest reading under its own timestamp. "Fewer readings" is applied as a rate limit
+     * on the way out ([DataSmoothing.exchangeThrottleIntervalMinutes]), not by resolving the
+     * snapshot at the last point of a completed chunk. Every exchange destination — including the
+     * xDrip/xInfuus loop feed — shares this one mode; there is no separate loop-feed variant.
+     */
+    internal fun exchangeSmoothingMode(
+        smoothingMinutes: Int,
+        graphOnly: Boolean,
+        exchangeOutputsOnly: Boolean,
+        collapseChunks: Boolean,
+        causal: Boolean = false
+    ): SmoothingMode = exchangeSmoothingMode(
+        smoothingMinutes,
+        DataSmoothing.legacyTargets(graphOnly, exchangeOutputsOnly, collapseChunks),
+        causal
+    )
+
+    internal fun exchangeSmoothingMode(
+        smoothingMinutes: Int,
+        targets: DataSmoothing.Targets,
+        causal: Boolean = false
+    ): SmoothingMode = SmoothingMode(
+        smoothAllData = DataSmoothing.exchangeSmoothingMinutes(smoothingMinutes, targets) > 0,
+        smoothingMinutes = smoothingMinutes,
+        collapseChunks = false,
+        causal = causal
+    )
 
     @JvmStatic
     fun getFreshNotGlucose(maxAgeMillis: Long): notGlucose? {
@@ -455,7 +670,7 @@ object CurrentDisplaySource {
             ?: liveValue?.takeIf { allowLiveFallback && it.isFinite() && it > 0.1f }
     }
 
-    private fun resolveDisplayValuesForPoint(
+    internal fun resolveDisplayValuesForPoint(
         point: GlucosePoint,
         viewMode: Int,
         isMmol: Boolean,
@@ -493,7 +708,8 @@ object CurrentDisplaySource {
         points: List<GlucosePoint>,
         current: CurrentGlucoseSource.Snapshot?,
         historyStart: Long,
-        viewMode: Int
+        viewMode: Int,
+        preferIncomingSample: Boolean
     ): List<GlucosePoint> {
         if (current == null || current.timeMillis < historyStart) {
             return points
@@ -501,6 +717,7 @@ object CurrentDisplaySource {
         val latestHistory = points.lastOrNull()
         if (latestHistory != null &&
             kotlin.math.abs(latestHistory.timestamp - current.timeMillis) <= MATCH_WINDOW_MS &&
+            (!preferIncomingSample || latestHistory.timestamp == current.timeMillis) &&
             hasUsableDisplayLane(latestHistory, viewMode)
         ) {
             return points
@@ -595,7 +812,7 @@ object CurrentDisplaySource {
         return SensorIdentity.matches(candidate, expected)
     }
 
-    private fun findExactPoint(points: List<GlucosePoint>, targetTimeMillis: Long): GlucosePoint? {
+    internal fun findExactPoint(points: List<GlucosePoint>, targetTimeMillis: Long): GlucosePoint? {
         if (points.isEmpty()) {
             return null
         }
@@ -625,10 +842,21 @@ object CurrentDisplaySource {
     @JvmStatic
     fun resolveViewModeForSensor(sensorName: String?): Int = resolveSensorViewMode(sensorName)
 
-    /** Updates the same resolved driver identity used by [resolveViewModeForSensor]. */
+    /**
+     * Updates the same resolved driver identity used by [resolveViewModeForSensor].
+     *
+     * The persisted store is always written, not just the driver and native
+     * copies. On a watch following a phone-held sensor there is no local driver
+     * and often no native data pointer either, so every earlier path returned
+     * false and the mode control did nothing at all.
+     */
     @JvmStatic
     fun setViewModeForSensor(sensorName: String?, mode: Int): Boolean {
         val normalized = tk.glucodata.drivers.ManagedSensorViewModeStore.sanitize(mode)
+        if (sensorName.isNullOrEmpty()) {
+            return false
+        }
+        tk.glucodata.drivers.ManagedSensorViewModeStore.write(Applic.app, sensorName, normalized)
         tk.glucodata.drivers.ManagedSensorRuntime.resolveDriver(sensorName)?.let { driver ->
             driver.viewMode = normalized
             val ptr = driver.getManagedUiSnapshot()?.dataptr ?: 0L
@@ -637,24 +865,42 @@ object CurrentDisplaySource {
             }
             return true
         }
-        if (sensorName.isNullOrEmpty() || !SensorIdentity.hasNativeSensorBacking(sensorName)) {
-            return false
+        // A managed driver's native mirror may survive while its BLE callback
+        // is absent. Updating by identity needs no callback pointer or new shell.
+        runCatching {
+            Natives.setSensorViewMode(SensorIdentity.resolveNativeSensorName(sensorName), normalized)
         }
-        return runCatching {
-            val dataptr = Natives.getdataptr(sensorName)
-            if (dataptr == 0L) false else {
-                Natives.setViewMode(dataptr, normalized)
-                true
+        if (SensorIdentity.hasNativeSensorBacking(sensorName)) {
+            runCatching {
+                val dataptr = Natives.getdataptr(sensorName)
+                if (dataptr != 0L) {
+                    Natives.setViewMode(dataptr, normalized)
+                }
             }
-        }.getOrDefault(false)
+        }
+        return true
     }
 
-    private fun resolveSensorViewMode(sensorName: String?): Int {
+    /** Native exports already have a mode; retain it when no managed choice exists. */
+    @JvmStatic
+    fun resolveViewModeForNativeExport(sensorName: String?, nativeViewMode: Int): Int =
+        resolveSensorViewMode(sensorName, nativeViewMode)
+
+    private fun resolveSensorViewMode(sensorName: String?, nativeViewMode: Int? = null): Int {
         if (sensorName.isNullOrEmpty()) {
-            return 0
+            return nativeViewMode ?: 0
         }
         tk.glucodata.drivers.ManagedSensorRuntime.resolveUiSnapshot(sensorName, sensorName)
             ?.let { return it.viewMode }
+        // No live driver: the persisted choice outranks native. Native only
+        // carries a mode for sensors this device streams itself, so on a watch
+        // following a phone-held sensor it reports a permanent 0 and used to
+        // shadow whatever the user picked. Every writer keeps the store current.
+        tk.glucodata.drivers.ManagedSensorViewModeStore.readOrNull(Applic.app, sensorName)
+            ?.let { return it }
+        if (nativeViewMode != null) {
+            return nativeViewMode
+        }
         if (!SensorIdentity.hasNativeSensorBacking(sensorName)) {
             return 0
         }
